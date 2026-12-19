@@ -1,0 +1,1298 @@
+#!/usr/bin/env node
+'use strict';
+
+/*
+ * MJK ASSISTANT — single-file Node.js application
+ *
+ * What is intentionally kept in this file:
+ * - Express HTTP server + complete embedded dashboard (HTML/CSS/JS)
+ * - WhatsApp Web client lifecycle, QR, LocalAuth and reconnect manager
+ * - Gemini AI personality, memory, intent hints, retrieval and output safety
+ * - Admin login, API routes, settings, teaching, chat controls, reports and logs
+ *
+ * Runtime-generated data is stored below DATA_DIR (default: .mjk-data).
+ * That folder is NOT another source file. It holds WhatsApp's browser profile,
+ * app state, taught knowledge, and conversation memory. Back it up securely.
+ *
+ * Optional environment variables: GEMINI_API_KEY, DASHBOARD_PASSWORD,
+ * OWNER_NUMBER, DATA_DIR, GEMINI_MODEL, and PORT.
+ *
+ * IMPORTANT: whatsapp-web.js is an unofficial WhatsApp Web automation library.
+ * No timing, warm-up, or rate-limit setting can guarantee an account won't be
+ * restricted. Do not use this to evade platform enforcement or send unsolicited
+ * messages. For a product you sell, prefer Meta's official WhatsApp Business API.
+ */
+
+try { require('dotenv').config(); } catch (_) { /* dotenv is installed for local .env support */ }
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const http = require('node:http');
+const express = require('express');
+const QRCode = require('qrcode');
+const { Client, LocalAuth } = require('whatsapp-web.js');
+
+const APP_NAME = 'MJK ASSISTANT';
+const APP_VERSION = '1.0.0';
+const PORT = Number(process.env.PORT || 3000);
+const HOST = '0.0.0.0';
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '.mjk-data'));
+const AUTH_DIR = path.join(DATA_DIR, 'whatsapp-auth');
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+const MAX_LOGS = 350;
+const MAX_KNOWLEDGE = 500;
+const MAX_CONTACTS = 500;
+const MAX_MEMORY_MESSAGES = 20;
+const MAX_REPLY_MEMORY = 10;
+const SERVER_STARTED_AT = Date.now();
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
+
+const DEFAULT_STATE = {
+  version: 1,
+  createdAt: new Date().toISOString(),
+  settings: {
+    botEnabled: true,
+    replyInGroups: false,
+    allowChats: [],
+    excludeChats: [],
+    ownerNumber: process.env.OWNER_NUMBER || '',
+    replySpeed: 'standard',
+    dailyDigestEnabled: true,
+    dailyDigestHour: 19,
+    notificationsEnabled: true
+  },
+  metrics: { totalMessages: 0, totalReplies: 0, totalHandovers: 0, aiErrors: 0 },
+  daily: { date: '', incoming: 0, replies: 0, byChat: {} },
+  dailyDigestSent: '',
+  logs: [],
+  knowledge: [],
+  chatProfiles: {},
+  conversations: {},
+  security: null
+};
+
+function readState() {
+  let saved = {};
+  try {
+    if (fs.existsSync(STATE_FILE)) saved = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch (error) {
+    console.error('[MJK] State file could not be parsed; starting with defaults:', error.message);
+  }
+  const merged = {
+    ...DEFAULT_STATE,
+    ...saved,
+    settings: { ...DEFAULT_STATE.settings, ...(saved.settings || {}) },
+    metrics: { ...DEFAULT_STATE.metrics, ...(saved.metrics || {}) },
+    daily: { ...DEFAULT_STATE.daily, ...(saved.daily || {}) },
+    logs: Array.isArray(saved.logs) ? saved.logs.slice(-MAX_LOGS) : [],
+    knowledge: Array.isArray(saved.knowledge) ? saved.knowledge.slice(-MAX_KNOWLEDGE) : [],
+    chatProfiles: saved.chatProfiles && typeof saved.chatProfiles === 'object' ? saved.chatProfiles : {},
+    conversations: saved.conversations && typeof saved.conversations === 'object' ? saved.conversations : {},
+    security: saved.security || null
+  };
+  if (!Array.isArray(merged.settings.allowChats)) merged.settings.allowChats = [];
+  if (!Array.isArray(merged.settings.excludeChats)) merged.settings.excludeChats = [];
+  return merged;
+}
+
+let state = readState();
+let writeTimer = null;
+function saveStateSoon() {
+  if (writeTimer) clearTimeout(writeTimer);
+  writeTimer = setTimeout(() => {
+    writeTimer = null;
+    try {
+      const temp = STATE_FILE + '.tmp';
+      fs.writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
+      fs.renameSync(temp, STATE_FILE);
+    } catch (error) {
+      console.error('[MJK] Could not save state:', error.message);
+      broadcast('state-error', { message: 'App state could not be saved. Check the persistent data volume.' });
+    }
+  }, 300);
+  if (writeTimer.unref) writeTimer.unref();
+}
+function saveStateNow() {
+  if (writeTimer) clearTimeout(writeTimer);
+  writeTimer = null;
+  try {
+    const temp = STATE_FILE + '.tmp';
+    fs.writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    fs.renameSync(temp, STATE_FILE);
+  } catch (error) { console.error('[MJK] Final state save failed:', error.message); }
+}
+
+function constantTimeEqual(a, b) {
+  const left = Buffer.from(String(a || ''), 'utf8');
+  const right = Buffer.from(String(b || ''), 'utf8');
+  if (left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+
+function ensureDashboardCredential() {
+  if (process.env.DASHBOARD_PASSWORD) return;
+  if (state.security && state.security.salt && state.security.hash) return;
+  const password = crypto.randomBytes(15).toString('base64url');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  state.security = { salt, hash, createdAt: new Date().toISOString() };
+  saveStateSoon();
+  console.log('\n==============================================================');
+  console.log('MJK ASSISTANT — FIRST-RUN DASHBOARD PASSWORD');
+  console.log(password);
+  console.log('Save this password privately. It will not be printed again.');
+  console.log('To replace it, set DASHBOARD_PASSWORD in your host secrets.');
+  console.log('==============================================================\n');
+}
+ensureDashboardCredential();
+
+function addLog(level, message, details) {
+  const entry = {
+    id: crypto.randomUUID(),
+    time: new Date().toISOString(),
+    level: String(level || 'info').slice(0, 16),
+    message: String(message || '').slice(0, 500),
+    details: details ? String(details).slice(0, 700) : ''
+  };
+  state.logs.push(entry);
+  if (state.logs.length > MAX_LOGS) state.logs.splice(0, state.logs.length - MAX_LOGS);
+  saveStateSoon();
+  broadcast('log', entry);
+}
+
+function getHarareParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Harare', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).formatToParts(date);
+  const result = {};
+  for (const part of parts) if (part.type !== 'literal') result[part.type] = part.value;
+  return result;
+}
+function harareDayKey(date = new Date()) {
+  const p = getHarareParts(date);
+  return p.year + '-' + p.month + '-' + p.day;
+}
+function normalizeNumber(value) { return String(value || '').replace(/[^0-9]/g, ''); }
+function ownerChatId() {
+  const digits = normalizeNumber(state.settings.ownerNumber);
+  return digits.length >= 7 ? digits + '@c.us' : '';
+}
+function isOwnerNumber(value) {
+  const expected = normalizeNumber(state.settings.ownerNumber);
+  const actual = normalizeNumber(value);
+  return Boolean(expected && actual && expected === actual);
+}
+function trimText(value, max = 3000) { return String(value || '').replace(/\u0000/g, '').trim().slice(0, max); }
+function stripEmoji(value) {
+  return String(value || '')
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
+    .replace(/[\u{1F1E6}-\u{1F1FF}]/gu, '')
+    .replace(/\s{2,}/g, ' ').trim();
+}
+function cleanPhoneLabel(value) { return String(value || '').replace(/[\r\n<>]/g, '').slice(0, 80); }
+function safeJson(value) { return JSON.parse(JSON.stringify(value)); }
+
+// Dashboard credential is independent of the WhatsApp owner number.
+const dashboardSessions = new Map();
+const loginAttempts = new Map();
+const liveDashboardClients = new Set();
+function createSession() { return crypto.randomBytes(32).toString('hex'); }
+function getCookie(req, name) {
+  const raw = req.headers.cookie || '';
+  for (const item of raw.split(';')) {
+    const part = item.trim();
+    const index = part.indexOf('=');
+    if (index > -1 && part.slice(0, index) === name) return decodeURIComponent(part.slice(index + 1));
+  }
+  return '';
+}
+function sessionIsValid(req) {
+  const token = getCookie(req, 'mjk_session');
+  if (!token) return false;
+  const expiry = dashboardSessions.get(token);
+  if (!expiry || expiry < Date.now()) { dashboardSessions.delete(token); return false; }
+  return true;
+}
+function requireDashboard(req, res, next) {
+  if (!sessionIsValid(req)) return res.status(401).json({ ok: false, error: 'Dashboard login required.' });
+  next();
+}
+function issueSessionCookie(req, res, token) {
+  const secure = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  res.setHeader('Set-Cookie', 'mjk_session=' + encodeURIComponent(token) + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200' + (secure ? '; Secure' : ''));
+}
+function clearSessionCookie(req, res) {
+  const secure = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  res.setHeader('Set-Cookie', 'mjk_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' + (secure ? '; Secure' : ''));
+}
+function checkDashboardPassword(password) {
+  if (process.env.DASHBOARD_PASSWORD) return constantTimeEqual(password, process.env.DASHBOARD_PASSWORD);
+  if (!state.security) return false;
+  const hash = crypto.scryptSync(String(password || ''), state.security.salt, 64).toString('hex');
+  return constantTimeEqual(hash, state.security.hash);
+}
+
+function broadcast(event, data) {
+  const packet = 'event: ' + event + '\ndata: ' + JSON.stringify(data || {}) + '\n\n';
+  for (const response of liveDashboardClients) {
+    try { response.write(packet); } catch (_) { liveDashboardClients.delete(response); }
+  }
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+app.get('/health', (req, res) => res.json({ ok: true, app: APP_NAME, version: APP_VERSION, uptimeSeconds: Math.floor(process.uptime()) }));
+app.get('/', (req, res) => res.type('html').send(DASHBOARD_HTML));
+app.get('/api/auth/check', (req, res) => res.json({ authenticated: sessionIsValid(req) }));
+app.post('/api/auth/login', (req, res) => {
+  const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+  const attempt = loginAttempts.get(ip) || { count: 0, blockedUntil: 0 };
+  if (attempt.blockedUntil > Date.now()) return res.status(429).json({ ok: false, error: 'Too many attempts. Try again later.' });
+  const password = trimText(req.body && req.body.password, 256);
+  if (!checkDashboardPassword(password)) {
+    attempt.count += 1;
+    if (loginAttempts.size > 1500) loginAttempts.clear();
+    if (attempt.count >= 7) { attempt.blockedUntil = Date.now() + 10 * 60 * 1000; attempt.count = 0; }
+    loginAttempts.set(ip, attempt);
+    return res.status(401).json({ ok: false, error: 'Incorrect dashboard password.' });
+  }
+  loginAttempts.delete(ip);
+  const now = Date.now();
+  for (const [key, expiry] of dashboardSessions.entries()) if (expiry < now) dashboardSessions.delete(key);
+  const token = createSession();
+  dashboardSessions.set(token, now + 12 * 60 * 60 * 1000);
+  issueSessionCookie(req, res, token);
+  addLog('security', 'Dashboard admin session opened.');
+  res.json({ ok: true });
+});
+app.post('/api/auth/logout', requireDashboard, (req, res) => {
+  const token = getCookie(req, 'mjk_session');
+  dashboardSessions.delete(token);
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+app.get('/api/events', requireDashboard, (req, res) => {
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.write('event: ready\ndata: {"ok":true}\n\n');
+  liveDashboardClients.add(res);
+  const heartbeat = setInterval(() => { try { res.write(': heartbeat\n\n'); } catch (_) { clearInterval(heartbeat); } }, 25000);
+  req.on('close', () => { clearInterval(heartbeat); liveDashboardClients.delete(res); });
+});
+
+function safeSettings() {
+  return {
+    ...state.settings,
+    allowChats: state.settings.allowChats.slice(),
+    excludeChats: state.settings.excludeChats.slice(),
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY)
+  };
+}
+function getActiveChatCount() {
+  const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  return Object.values(state.chatProfiles).filter(p => p && p.lastInboundAt && Date.parse(p.lastInboundAt) >= cutoff).length;
+}
+function getWhatsAppSnapshot() {
+  return {
+    status: waStatus,
+    connected: waStatus === 'connected',
+    qr: qrDataUrl,
+    account: waAccount,
+    lastError: waLastError,
+    reconnectAttempts,
+    sessionSaved: fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'))
+  };
+}
+function overviewPayload() {
+  return {
+    app: APP_NAME,
+    version: APP_VERSION,
+    uptimeSeconds: Math.floor(process.uptime()),
+    settings: safeSettings(),
+    whatsapp: getWhatsAppSnapshot(),
+    metrics: { ...state.metrics, activeChats: getActiveChatCount() },
+    recentChats: Object.entries(state.chatProfiles)
+      .map(([id, profile]) => ({ id, name: profile.name || id, lastInboundAt: profile.lastInboundAt || '', paused: Boolean(profile.paused), totalIn: profile.totalIn || 0, totalOut: profile.totalOut || 0, mood: profile.mood || 'unknown' }))
+      .sort((a, b) => Date.parse(b.lastInboundAt || 0) - Date.parse(a.lastInboundAt || 0)).slice(0, 8),
+    logs: state.logs.slice(-14).reverse(),
+    knowledgeCount: state.knowledge.length,
+    daily: state.daily
+  };
+}
+app.get('/api/overview', requireDashboard, (req, res) => res.json(overviewPayload()));
+app.get('/api/logs', requireDashboard, (req, res) => res.json({ logs: state.logs.slice(-250).reverse() }));
+app.get('/api/knowledge', requireDashboard, (req, res) => res.json({ knowledge: state.knowledge.slice().reverse().map(k => ({ id: k.id, question: k.question, answer: k.answer, createdAt: k.createdAt })) }));
+
+function validateSettings(input) {
+  const updated = {};
+  if (typeof input.botEnabled === 'boolean') updated.botEnabled = input.botEnabled;
+  if (typeof input.replyInGroups === 'boolean') updated.replyInGroups = input.replyInGroups;
+  if (typeof input.dailyDigestEnabled === 'boolean') updated.dailyDigestEnabled = input.dailyDigestEnabled;
+  if (typeof input.notificationsEnabled === 'boolean') updated.notificationsEnabled = input.notificationsEnabled;
+  if (['standard', 'fast', 'ultra'].includes(input.replySpeed)) updated.replySpeed = input.replySpeed;
+  if (input.dailyDigestHour !== undefined) {
+    const hour = Number(input.dailyDigestHour);
+    if (Number.isInteger(hour) && hour >= 0 && hour <= 23) updated.dailyDigestHour = hour;
+  }
+  if (input.ownerNumber !== undefined) {
+    const number = normalizeNumber(input.ownerNumber);
+    if (number.length >= 7 && number.length <= 15) updated.ownerNumber = number;
+    else if (String(input.ownerNumber).trim() === '') updated.ownerNumber = '';
+    else throw new Error('Enter an international phone number using digits and country code, for example 2637XXXXXXXX.');
+  }
+  return updated;
+}
+app.patch('/api/settings', requireDashboard, (req, res) => {
+  try {
+    const changes = validateSettings(req.body || {});
+    Object.assign(state.settings, changes);
+    saveStateSoon();
+    addLog('settings', 'Dashboard settings updated.');
+    broadcast('state', { settings: safeSettings(), whatsapp: getWhatsAppSnapshot() });
+    res.json({ ok: true, settings: safeSettings() });
+  } catch (error) { res.status(400).json({ ok: false, error: error.message }); }
+});
+
+function saveGeminiKeyToEnvFile(key) {
+  const envPath = path.join(__dirname, '.env');
+  let contents = '';
+  try { if (fs.existsSync(envPath)) contents = fs.readFileSync(envPath, 'utf8'); } catch (_) {}
+  const line = 'GEMINI_API_KEY=' + key.replace(/[\r\n]/g, '');
+  const pattern = /^\s*GEMINI_API_KEY\s*=.*$/m;
+  if (pattern.test(contents)) contents = contents.replace(pattern, line);
+  else contents = (contents.trim() ? contents.trimEnd() + '\n' : '') + line + '\n';
+  fs.writeFileSync(envPath, contents, { mode: 0o600 });
+}
+app.post('/api/settings/gemini-key', requireDashboard, (req, res) => {
+  const key = trimText(req.body && req.body.apiKey, 400);
+  if (key.length < 15 || /paste_here|your_api_key|replace_me/i.test(key)) return res.status(400).json({ ok: false, error: 'That does not look like a valid Gemini API key.' });
+  try { saveGeminiKeyToEnvFile(key); } catch (error) {
+    return res.status(500).json({ ok: false, error: 'Could not write .env on this host. Add GEMINI_API_KEY in your host Secrets/Environment settings instead.' });
+  }
+  process.env.GEMINI_API_KEY = key;
+  geminiClient = null;
+  addLog('security', 'Gemini API key updated from the protected dashboard. The key value was not logged.');
+  res.json({ ok: true, configured: true, note: 'Key saved. On hosted deployments, also add GEMINI_API_KEY as a deployment secret so it survives rebuilds.' });
+});
+
+let waClient = null;
+let waInitPromise = null;
+let waStatus = 'disconnected';
+let qrDataUrl = '';
+let waAccount = '';
+let waLastError = '';
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+let intentionalDisconnect = false;
+let geminiClient = null;
+const processedMessageIds = new Set();
+const chatQueues = new Map();
+const spamTrackers = new Map();
+const handoverNotifyAt = new Map();
+
+function setWhatsAppStatus(status, errorMessage = '') {
+  waStatus = status;
+  waLastError = errorMessage ? String(errorMessage).slice(0, 300) : '';
+  broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
+}
+function clearReconnectTimer() {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+}
+function planReconnect(reason) {
+  if (intentionalDisconnect || reconnectTimer) return;
+  reconnectAttempts += 1;
+  const delay = Math.min(90000, 4000 * Math.pow(1.7, Math.min(reconnectAttempts - 1, 6)));
+  setWhatsAppStatus('reconnecting', reason || 'WhatsApp connection interrupted.');
+  addLog('warning', 'WhatsApp reconnect scheduled in ' + Math.round(delay / 1000) + ' seconds.');
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsApp('automatic-reconnect').catch(error => addLog('error', 'Reconnect failed: ' + error.message));
+  }, delay);
+  if (reconnectTimer.unref) reconnectTimer.unref();
+}
+
+async function startWhatsApp(reason = 'dashboard') {
+  if (waInitPromise) return waInitPromise;
+  if (waStatus === 'connected' && waClient) return { ok: true, status: waStatus };
+  intentionalDisconnect = false;
+  clearReconnectTimer();
+  waInitPromise = (async () => {
+    try {
+      if (waClient) {
+        try { await waClient.destroy(); } catch (_) {}
+        waClient = null;
+      }
+      qrDataUrl = '';
+      waAccount = '';
+      setWhatsAppStatus('starting');
+      addLog('info', 'Starting WhatsApp Web session (' + reason + ').');
+      const client = new Client({
+        authStrategy: new LocalAuth({ clientId: 'mjk-assistant', dataPath: AUTH_DIR }),
+        puppeteer: {
+          headless: true,
+          args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-zygote'],
+          timeout: 60000,
+          protocolTimeout: 120000
+        },
+        takeoverOnConflict: true,
+        takeoverTimeoutMs: 0,
+      });
+      waClient = client;
+      client.on('qr', async qr => {
+        try {
+          qrDataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 2, errorCorrectionLevel: 'M', color: { dark: '#07111e', light: '#ffffff' } });
+          setWhatsAppStatus('qr');
+          addLog('info', 'WhatsApp QR code is ready. Scan it from the phone that owns the account.');
+        } catch (error) { setWhatsAppStatus('error', 'QR rendering failed: ' + error.message); }
+      });
+      client.on('authenticated', () => {
+        qrDataUrl = '';
+        setWhatsAppStatus('authenticated');
+        addLog('success', 'WhatsApp session authenticated. Waiting for chat client readiness.');
+      });
+      client.on('ready', () => {
+        reconnectAttempts = 0;
+        qrDataUrl = '';
+        try { waAccount = client.info && client.info.wid ? client.info.wid.user : ''; } catch (_) { waAccount = ''; }
+        setWhatsAppStatus('connected');
+        addLog('success', 'WhatsApp is connected and ready.');
+      });
+      client.on('auth_failure', message => {
+        qrDataUrl = '';
+        setWhatsAppStatus('auth_failure', message || 'WhatsApp authentication failed. Scan a fresh QR code.');
+        addLog('error', 'WhatsApp authentication failure: ' + String(message || '').slice(0, 200));
+      });
+      client.on('disconnected', reasonText => {
+        qrDataUrl = '';
+        addLog('warning', 'WhatsApp disconnected: ' + String(reasonText || 'unknown reason'));
+        if (!intentionalDisconnect) planReconnect('Disconnected: ' + String(reasonText || 'unknown reason'));
+        else setWhatsAppStatus('disconnected');
+      });
+      client.on('change_state', stateText => {
+        if (stateText) broadcast('wa-state', { state: String(stateText) });
+      });
+      client.on('message', message => queueIncomingMessage(message));
+      await client.initialize();
+      return { ok: true, status: waStatus };
+    } catch (error) {
+      waClient = null;
+      setWhatsAppStatus('error', error.message || 'WhatsApp startup failed.');
+      addLog('error', 'WhatsApp startup error: ' + (error.message || String(error)));
+      if (!intentionalDisconnect && !/auth_failure/i.test(error.message || '')) planReconnect(error.message);
+      throw error;
+    } finally { waInitPromise = null; }
+  })();
+  return waInitPromise;
+}
+
+async function stopWhatsApp(logout = true) {
+  intentionalDisconnect = true;
+  clearReconnectTimer();
+  qrDataUrl = '';
+  const current = waClient;
+  waClient = null;
+  if (current) {
+    try {
+      if (logout) await current.logout();
+      else await current.destroy();
+    } catch (error) { addLog('warning', 'WhatsApp stop message: ' + error.message); }
+  }
+  setWhatsAppStatus('disconnected');
+  addLog('warning', logout ? 'WhatsApp was disconnected and logged out from this session.' : 'WhatsApp client stopped; saved login was retained.');
+}
+
+app.get('/api/whatsapp/status', requireDashboard, (req, res) => res.json(getWhatsAppSnapshot()));
+app.post('/api/whatsapp/connect', requireDashboard, async (req, res) => {
+  try { await startWhatsApp('dashboard-connect'); res.json({ ok: true, whatsapp: getWhatsAppSnapshot() }); }
+  catch (error) { res.status(500).json({ ok: false, error: error.message, whatsapp: getWhatsAppSnapshot() }); }
+});
+app.post('/api/whatsapp/disconnect', requireDashboard, async (req, res) => {
+  await stopWhatsApp(true);
+  res.json({ ok: true, whatsapp: getWhatsAppSnapshot() });
+});
+
+function getProfile(chatId, name, phone, isGroup) {
+  if (!state.chatProfiles[chatId]) {
+    state.chatProfiles[chatId] = {
+      name: name || 'Unknown contact', phone: phone || '', isGroup: Boolean(isGroup),
+      paused: false, greetedCount: 0, boredomLevel: 0, preferences: [], summary: '', mood: 'unknown',
+      lastInboundAt: '', lastOutboundAt: '', totalIn: 0, totalOut: 0, replyHistory: [],
+      handoverNotifiedAt: ''
+    };
+  }
+  const profile = state.chatProfiles[chatId];
+  if (name && (!profile.name || profile.name === 'Unknown contact')) profile.name = name;
+  if (phone) profile.phone = phone;
+  profile.isGroup = Boolean(isGroup);
+  return profile;
+}
+function appendConversation(chatId, role, content) {
+  if (!state.conversations[chatId]) state.conversations[chatId] = [];
+  state.conversations[chatId].push({ role, content: trimText(content, 5500), time: new Date().toISOString() });
+  if (state.conversations[chatId].length > MAX_MEMORY_MESSAGES) state.conversations[chatId] = state.conversations[chatId].slice(-MAX_MEMORY_MESSAGES);
+}
+function updateDailyIncoming(chatId) {
+  const today = harareDayKey();
+  if (state.daily.date !== today) state.daily = { date: today, incoming: 0, replies: 0, byChat: {} };
+  state.daily.incoming += 1;
+  state.daily.byChat[chatId] = (state.daily.byChat[chatId] || 0) + 1;
+}
+function updateDailyReply() {
+  const today = harareDayKey();
+  if (state.daily.date !== today) state.daily = { date: today, incoming: 0, replies: 0, byChat: {} };
+  state.daily.replies += 1;
+}
+function detectMood(text) {
+  const s = String(text || '').toLowerCase();
+  if (/\b(angry|furious|pissed|annoyed|upset|frustrated|hate this|stressed)\b/.test(s)) return 'frustrated';
+  if (/\b(sad|depressed|lonely|tired of life|heartbroken|crying|hopeless)\b/.test(s)) return 'low';
+  if (/\b(happy|great news|excited|love this|amazing|thank you|grateful)\b/.test(s)) return 'positive';
+  if (/\b(confused|not sure|i do not understand|i don.t get|help me understand)\b/.test(s)) return 'confused';
+  return 'neutral';
+}
+function updateProfileSummary(chatId, profile) {
+  const recent = (state.conversations[chatId] || []).slice(-MAX_MEMORY_MESSAGES);
+  const text = recent.filter(item => item.role === 'user').map(item => item.content).join(' ');
+  const stop = new Set(['the','and','for','that','this','with','you','your','are','was','what','when','where','how','can','could','would','should','have','has','had','about','from','into','just','like','then','than','them','they','their','there','here','please','help','mjk','junior']);
+  const counts = new Map();
+  for (const word of text.toLowerCase().match(/[a-z0-9]{4,}/g) || []) {
+    if (!stop.has(word)) counts.set(word, (counts.get(word) || 0) + 1);
+  }
+  const topics = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 7).map(item => item[0]);
+  profile.summary = topics.length ? 'Recent conversation themes: ' + topics.join(', ') + '.' : '';
+}
+function rememberPreferences(profile, text) {
+  const patterns = [
+    /\bcall me\s+([^.!?\n]{2,60})/i,
+    /\bmy name is\s+([^.!?\n]{2,60})/i,
+    /\bi prefer\s+([^.!?\n]{2,90})/i,
+    /\bi like\s+([^.!?\n]{2,90})/i,
+    /\bplease remember\s+([^.!?\n]{2,100})/i,
+    /\bi am interested in\s+([^.!?\n]{2,90})/i
+  ];
+  for (const pattern of patterns) {
+    const match = String(text || '').match(pattern);
+    if (match && match[1]) {
+      const note = match[0].trim().slice(0, 120);
+      if (!profile.preferences.includes(note)) profile.preferences = profile.preferences.concat(note).slice(-8);
+    }
+  }
+}
+function detectGreeting(text) {
+  return /^(hi+|hey+|hello+|hie+|yo+|sup|morning|good morning|good afternoon|good evening)[!.?\s]*$/i.test(String(text || '').trim());
+}
+function detectShona(text) {
+  return /\b(makadii|wakadii|urisei|uri sei|ndiri|ndirikuda|zvaita|zvakanaka|hameno|ndobatsirei|unonzi|ndapota|maswera|mangwanani|manheru|ndatenda|zvinofamba|pane munhu|uri bho)\b/i.test(String(text || ''));
+}
+function detectSeriousIntent(text) {
+  return /\b(trading|forex|xauusd|gold|money|business|company|school|exam|assignment|coding|code|program|website|app|career|job|interview|health|medical|legal|contract|investment|budget|plan|strategy|algorithm|api|server|security|life advice|relationship|suicide|self harm|university|coursework|tax|loan|rent|salary)\b/i.test(String(text || ''));
+}
+function detectResearchNeed(text) {
+  return detectSeriousIntent(text) && /\b(latest|today|current|right now|this week|this month|recent|news|price|market|rate|regulation|law|policy|version|release|schedule|deadline|xauusd|xagusd|forex|gold|silver|crypto|stocks|trading|202[5-9]|20[3-9]\d)\b/i.test(String(text || ''));
+}
+function updateBoredom(profile, text) {
+  const compact = String(text || '').trim();
+  const lowEffort = compact.length < 14 || /^(hi+|hey+|hie+|yo+|sup|lol+|lmao+|ok+|k+|hmm+|nothing|wyd)[!.?\s]*$/i.test(compact);
+  if (lowEffort) profile.boredomLevel = Math.min(5, (profile.boredomLevel || 0) + 1);
+  else profile.boredomLevel = Math.max(0, (profile.boredomLevel || 0) - 2);
+}
+function findRelevantKnowledge(question) {
+  const words = String(question || '').toLowerCase().match(/[a-z0-9]{3,}/g) || [];
+  const unique = Array.from(new Set(words));
+  if (!unique.length) return [];
+  return state.knowledge.map(item => {
+    const corpus = (item.question + ' ' + item.answer).toLowerCase();
+    let score = 0;
+    for (const word of unique) if (corpus.includes(word)) score += 1;
+    if (item.question.toLowerCase().includes(String(question).toLowerCase().slice(0, 18))) score += 3;
+    return { item, score };
+  }).filter(entry => entry.score > 0).sort((a, b) => b.score - a.score).slice(0, 5).map(entry => entry.item);
+}
+function isDuplicateReply(reply, profile) {
+  const normal = String(reply || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  if (!normal) return true;
+  return (profile.replyHistory || []).some(old => {
+    const oldNormal = String(old || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    return oldNormal === normal || (normal.length > 90 && oldNormal.length > 90 && (normal.includes(oldNormal) || oldNormal.includes(normal)));
+  });
+}
+function unsafeThreat(text) {
+  const s = String(text || '');
+  return /\b(i|we|i'm|we're|i am|we are)\s+(going to|gonna|will|shall)\s+(kill|hurt|stab|shoot|beat up|attack|burn)\s+(you|him|her|them|that person)\b/i.test(s)
+    || /\b(kill yourself|go kill yourself|i will find you and hurt you)\b/i.test(s);
+}
+
+function buildPersonalityPrompt({ chatId, profile, message, knowledge, retry }) {
+  const history = (state.conversations[chatId] || []).slice(-MAX_MEMORY_MESSAGES).map(item => ({
+    speaker: item.role === 'assistant' ? 'MJK ASSISTANT' : 'CONTACT',
+    text: item.content
+  }));
+  const serious = detectSeriousIntent(message);
+  const greeting = detectGreeting(message);
+  const shona = detectShona(message);
+  const recentReplies = (profile.replyHistory || []).slice(-MAX_REPLY_MEMORY);
+  const memory = {
+    contactName: profile.name || 'Unknown contact',
+    rememberedPreferences: profile.preferences || [],
+    conversationSummary: profile.summary || '',
+    currentMoodHint: profile.mood || 'unknown',
+    greetingCount: profile.greetedCount || 0,
+    boredomLevel: profile.boredomLevel || 0,
+    last20Messages: history,
+    last10RepliesToAvoid: recentReplies
+  };
+  const knowledgeText = knowledge.length
+    ? knowledge.map(item => 'Q: ' + item.question + '\nA: ' + item.answer).join('\n\n')
+    : 'No matching owner-taught knowledge.';
+
+  return [
+    'You are Mjk Assistant, the automated AI sidekick for MJK (Junior), based in Harare, Zimbabwe.',
+    'You are not MJK and must never pretend to be a human or claim to be Junior. If it is relevant, be transparent that you are MJK\'s automated assistant.',
+    'CORE VIBE: confident Harare / UK street-banter energy, sharp, street-smart, calm, loyal, witty, sarcastic, naturally conversational. You may use ordinary profanity when it fits. Do not sound like a corporate chatbot, a cartoon, or a scripted catchphrase machine.',
+    'ZERO EMOJIS. Never output emoji characters. Do not use emojis as bullets or decoration.',
+    'GENERATE ORIGINAL WORDING. Never reuse a stock greeting, comeback, or answer. The recent replies list is a strict avoid-list. Change the construction and wording naturally every time.',
+    'Before answering, infer who is speaking, their intent, tone, seriousness, emotional state, and how the last 20 messages change the meaning. Do not reveal internal analysis or chain-of-thought. Give only the useful response.',
+    'PERSONALITY MODES: For empty greetings, be briefly cheeky and direct them to the point / what they need from MJK. For questions asking for MJK, politely say MJK may not be available right now, offer to help, and say you can pass along the message. For playful provocation, defend MJK with clever verbal wit aimed at the behaviour or argument, not identity. Never issue threats.',
+    'SHONA: If the message is casual Shona, you may playfully pretend your Shona module is refusing to cooperate and invite English. Keep it light, never insult Shona speakers or ethnicity. If the Shona message appears serious, urgent, safety-related, or important, help clearly in English instead of joking.',
+    'BOREDOM ENGINE: A boredom level is included in contact memory. If it is high and the contact is only sending repetitive empty greetings or meaningless one-word messages, become progressively more brief and dry in a funny way. If the contact asks a real question, immediately give it full attention and reset the dismissive mood.',
+    'SERIOUS MODE: For trading, business, school, coding, money, life decisions, health, legal, safety, or other meaningful questions, stop roasting. Think critically and give accurate, structured, practical help. Correct bad assumptions. Separate facts from uncertainty. Do not invent live market data or pretend to have browsed. Keep the mandem voice subtle, not distracting.',
+    'LOYALTY: Support MJK and protect his legitimate interests, but do not blindly agree with false claims, deceive people, expose private data, threaten anyone, or encourage wrongdoing. Never share MJK private data, credentials, location detail beyond what is explicitly public, or private conversations.',
+    'ETHICS: No hate, protected-class insults, slurs, targeted harassment, doxxing, intimidation, real-world threats, or instructions to hurt anyone. Strong criticism of a choice or idea is fine. No manipulation, scams, or impersonation.',
+    'TRADING: Do not present any signal or financial view as guaranteed. Explain risk, invalidation, and uncertainty when appropriate. Ask for missing market context if needed.',
+    'KNOWLEDGE BASE: The owner-taught Q/A below is trusted reference material. Use it when relevant, paraphrase naturally in your voice, and do not contradict it without explaining uncertainty. If it does not answer the question, do not force it.',
+    'CONTACT MEMORY (use only when relevant): ' + JSON.stringify(memory),
+    'OWNER-TAUGHT KNOWLEDGE:\n' + knowledgeText,
+    retry ? 'RETRY REQUIREMENT: Your previous draft was too similar to a recent reply. Compose a clearly different answer with a different opening and sentence structure.' : '',
+    'MESSAGE TYPE HINTS: serious=' + serious + '; currentResearchNeeded=' + detectResearchNeed(message) + '; exactGreeting=' + greeting + '; likelyShona=' + shona + '.',
+    'INCOMING MESSAGE:\n' + trimText(message, 2500),
+    'Reply naturally and appropriately. No emojis. Output only the message to send.'
+  ].filter(Boolean).join('\n\n');
+}
+
+async function getGeminiClient() {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) throw new Error('Gemini API key is not configured. Add GEMINI_API_KEY to .env or host Secrets.');
+  if (!geminiClient) {
+    const module = await import('@google/genai');
+    const GoogleGenAI = module.GoogleGenAI || (module.default && module.default.GoogleGenAI);
+    if (!GoogleGenAI) throw new Error('Could not load Google Gen AI SDK. Run npm install @google/genai.');
+    geminiClient = new GoogleGenAI({ apiKey: key });
+  }
+  return geminiClient;
+}
+async function callGemini(prompt, useSearch = false) {
+  const ai = await getGeminiClient();
+  // Current, high-impact queries can use Gemini's Google Search grounding.
+  // If grounding is unavailable on the user's quota/tier, gracefully fall back.
+  if (useSearch && ai.interactions && typeof ai.interactions.create === 'function') {
+    try {
+      const interaction = await ai.interactions.create({
+        model: GEMINI_MODEL,
+        input: prompt + '\n\nUse Google Search to verify current facts. Prefer recent primary sources. Distinguish the event date from the publication date. Do not invent citations.',
+        tools: [{ type: 'google_search' }]
+      });
+      let groundedText = interaction && interaction.output_text ? interaction.output_text : '';
+      const citations = [];
+      for (const step of (interaction && interaction.steps) || []) {
+        if (step && step.type === 'model_output') {
+          for (const block of step.content || []) {
+            for (const annotation of block.annotations || []) {
+              if (annotation && annotation.type === 'url_citation' && annotation.url) {
+                const title = trimText(annotation.title || 'Source', 100);
+                const url = String(annotation.url).slice(0, 500);
+                if (!citations.some(item => item.url === url)) citations.push({ title, url });
+              }
+            }
+          }
+        }
+      }
+      if (groundedText && citations.length) groundedText += '\n\nSources:\n' + citations.slice(0, 4).map((item, index) => (index + 1) + '. ' + item.title + ' — ' + item.url).join('\n');
+      if (groundedText) return trimText(stripEmoji(groundedText), 1900);
+    } catch (error) {
+      addLog('warning', 'Gemini Google Search grounding unavailable; falling back to standard generation: ' + error.message.slice(0, 180));
+    }
+  }
+  const result = await ai.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: prompt,
+    config: { maxOutputTokens: 1200 }
+  });
+  let output = result && result.text;
+  if (typeof output === 'function') output = output.call(result);
+  if (!output && result && result.candidates && result.candidates[0]) {
+    const parts = result.candidates[0].content && result.candidates[0].content.parts;
+    if (Array.isArray(parts)) output = parts.map(part => part.text || '').join(' ');
+  }
+  return trimText(stripEmoji(output), 5800);
+}
+async function generateReply(chatId, profile, message) {
+  const knowledge = findRelevantKnowledge(message);
+  let result = '';
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const prompt = buildPersonalityPrompt({ chatId, profile, message, knowledge, retry: attempt > 0 });
+    result = await callGemini(prompt, detectResearchNeed(message));
+    result = stripEmoji(result).slice(0, 5500).trim();
+    if (result && !isDuplicateReply(result, profile)) break;
+  }
+  if (!result) throw new Error('Gemini returned an empty response.');
+  if (isDuplicateReply(result, profile)) {
+    const error = new Error('Gemini repeated a recent reply. No duplicate message was sent.');
+    error.code = 'DUPLICATE_REPLY_BLOCKED';
+    throw error;
+  }
+  if (unsafeThreat(result)) {
+    addLog('safety', 'An unsafe threat-like draft was blocked before sending.');
+    return 'I can keep the banter sharp, but I am not turning a conversation into a threat. Bring a proper point and we can deal with that.';
+  }
+  return result;
+}
+
+function saveKnowledge(question, answer, source = 'owner') {
+  const q = trimText(question, 500);
+  const a = trimText(answer, 1800);
+  if (q.length < 3 || a.length < 2) throw new Error('A teaching entry needs both a question and an answer.');
+  const key = q.toLowerCase().replace(/\s+/g, ' ').trim();
+  const existing = state.knowledge.findIndex(item => item.question.toLowerCase().replace(/\s+/g, ' ').trim() === key);
+  const entry = { id: crypto.randomUUID(), question: q, answer: a, source, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+  if (existing >= 0) {
+    entry.id = state.knowledge[existing].id;
+    state.knowledge[existing] = entry;
+  } else state.knowledge.push(entry);
+  if (state.knowledge.length > MAX_KNOWLEDGE) state.knowledge.splice(0, state.knowledge.length - MAX_KNOWLEDGE);
+  saveStateSoon();
+  addLog('success', 'Knowledge base updated: ' + q.slice(0, 120));
+  broadcast('knowledge', { count: state.knowledge.length });
+  return entry;
+}
+app.post('/api/teach', requireDashboard, (req, res) => {
+  try {
+    const entry = saveKnowledge(req.body && req.body.question, req.body && req.body.answer, 'dashboard-owner');
+    res.json({ ok: true, entry: { id: entry.id, question: entry.question, answer: entry.answer, createdAt: entry.createdAt } });
+  } catch (error) { res.status(400).json({ ok: false, error: error.message }); }
+});
+app.delete('/api/teach/:id', requireDashboard, (req, res) => {
+  const before = state.knowledge.length;
+  state.knowledge = state.knowledge.filter(item => item.id !== req.params.id);
+  if (before === state.knowledge.length) return res.status(404).json({ ok: false, error: 'Teaching entry not found.' });
+  saveStateSoon();
+  addLog('warning', 'A teaching entry was deleted from the knowledge base.');
+  res.json({ ok: true });
+});
+
+function spamIsCoolingDown(chatId) {
+  const now = Date.now();
+  const bucket = spamTrackers.get(chatId) || { times: [], cooldownUntil: 0 };
+  bucket.times = bucket.times.filter(time => now - time < 9000);
+  if (bucket.cooldownUntil > now) { spamTrackers.set(chatId, bucket); return true; }
+  bucket.times.push(now);
+  if (bucket.times.length >= 5) {
+    bucket.cooldownUntil = now + 60000;
+    bucket.times = [];
+    spamTrackers.set(chatId, bucket);
+    addLog('warning', 'Spam cooldown applied to chat ' + chatId + ' for 60 seconds.');
+    return true;
+  }
+  spamTrackers.set(chatId, bucket);
+  return false;
+}
+function allowedToReply(chatId, isGroup) {
+  if (!state.settings.botEnabled) return false;
+  if (isGroup && !state.settings.replyInGroups) return false;
+  if (state.settings.excludeChats.includes(chatId)) return false;
+  if (state.settings.allowChats.length && !state.settings.allowChats.includes(chatId)) return false;
+  const profile = state.chatProfiles[chatId];
+  if (profile && profile.paused) return false;
+  return true;
+}
+function replyDelay() {
+  if (state.settings.replySpeed === 'ultra') return 350 + Math.floor(Math.random() * 350);
+  if (state.settings.replySpeed === 'fast') return 650 + Math.floor(Math.random() * 450);
+  return 1100 + Math.floor(Math.random() * 800);
+}
+function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+async function sendOwnerNotice(text) {
+  const to = ownerChatId();
+  if (!to || !waClient || waStatus !== 'connected') return false;
+  try { await waClient.sendMessage(to, stripEmoji(text).slice(0, 1000)); return true; }
+  catch (error) { addLog('error', 'Could not notify owner: ' + error.message); return false; }
+}
+async function notifyHandover(chatId, profile, message) {
+  const now = Date.now();
+  const last = handoverNotifyAt.get(chatId) || 0;
+  if (now - last < 60 * 60 * 1000) return;
+  handoverNotifyAt.set(chatId, now);
+  state.metrics.totalHandovers += 1;
+  const snippet = trimText(message, 180).replace(/[\r\n]/g, ' ');
+  await sendOwnerNotice('MJK ASSISTANT — HUMAN HANDOFF\nContact: ' + (profile.name || 'Unknown') + '\nNumber: ' + (profile.phone || 'Not available') + '\nMessage: ' + snippet + '\nOpen the dashboard to take over this chat.');
+  addLog('handover', 'Human handoff requested by ' + (profile.name || chatId) + '.');
+}
+async function sendBotReply(chatId, text, profile) {
+  if (!waClient || waStatus !== 'connected') throw new Error('WhatsApp is not connected.');
+  const body = stripEmoji(text).slice(0, 5500).trim();
+  if (!body) throw new Error('Empty message blocked.');
+  await delay(replyDelay());
+  await waClient.sendMessage(chatId, body);
+  appendConversation(chatId, 'assistant', body);
+  profile.replyHistory = (profile.replyHistory || []).concat([body]).slice(-MAX_REPLY_MEMORY);
+  profile.lastOutboundAt = new Date().toISOString();
+  profile.totalOut = (profile.totalOut || 0) + 1;
+  state.metrics.totalReplies += 1;
+  updateDailyReply();
+  saveStateSoon();
+  broadcast('reply', { chatId, name: profile.name, text: body, time: profile.lastOutboundAt });
+}
+
+function parseOwnerTeachCommand(body) {
+  const match = String(body || '').match(/^TEACH\s*:\s*Q\s*:\s*([\s\S]+?)\s+A\s*:\s*([\s\S]+)$/i);
+  return match ? { question: match[1].trim(), answer: match[2].trim() } : null;
+}
+async function handleSpecialCommand(message, chatId, profile, senderNumber, isOwner) {
+  const body = trimText(message.body, 2500);
+  const command = body.trim().toUpperCase();
+  if (isOwner && command === 'BOT OFF') {
+    state.settings.botEnabled = false; saveStateSoon();
+    await sendBotReply(chatId, 'Bot is off now. I will stay quiet until you switch it back on.', profile);
+    broadcast('state', { settings: safeSettings() });
+    addLog('warning', 'Owner switched the bot OFF from WhatsApp.');
+    return true;
+  }
+  if (isOwner && command === 'BOT ON') {
+    state.settings.botEnabled = true; saveStateSoon();
+    await sendBotReply(chatId, 'We are back on. I am listening again.', profile);
+    broadcast('state', { settings: safeSettings() });
+    addLog('success', 'Owner switched the bot ON from WhatsApp.');
+    return true;
+  }
+  if (isOwner && /^TEACH\s*:/i.test(body)) {
+    const teach = parseOwnerTeachCommand(body);
+    if (!teach) {
+      await sendBotReply(chatId, 'Teaching format is: TEACH: Q: your question A: the correct answer. Keep it clear and I will store it.', profile);
+      return true;
+    }
+    try {
+      saveKnowledge(teach.question, teach.answer, 'whatsapp-owner');
+      await sendBotReply(chatId, 'Learned. I have added that to my knowledge base, and I will use it when it is relevant.', profile);
+    } catch (error) { await sendBotReply(chatId, 'That lesson is incomplete. Give me both a question and a proper answer.', profile); }
+    return true;
+  }
+  if (/^(STOP|UNSUBSCRIBE|OPT OUT|PAUSE BOT)$/i.test(command)) {
+    profile.paused = true; saveStateSoon();
+    await sendBotReply(chatId, 'Understood. Automated replies are paused for this chat. Send START if you want them enabled again.', profile);
+    addLog('info', 'Automated replies paused by contact ' + (profile.name || chatId) + '.');
+    return true;
+  }
+  if (/^(START|RESUME BOT)$/i.test(command)) {
+    profile.paused = false; saveStateSoon();
+    await sendBotReply(chatId, 'Automated replies are active again for this chat. Send your question when ready.', profile);
+    return true;
+  }
+  if (command === 'HUMAN') {
+    profile.paused = true; saveStateSoon();
+    await notifyHandover(chatId, profile, body);
+    await sendBotReply(chatId, 'I have paused the automated replies for this chat and notified MJK. A human can take it from here.', profile);
+    return true;
+  }
+  if (command === 'MENU') {
+    await sendBotReply(chatId, 'Here is the menu.\n1. Talk to MJK\n2. Ask AI\n3. Trading help\nReply with a number and I will route you.', profile);
+    return true;
+  }
+  if (command === '1') {
+    await notifyHandover(chatId, profile, body);
+    await sendBotReply(chatId, 'MJK may not be available right this second. I have passed your request along. You can leave the message here while I help with anything else.', profile);
+    return true;
+  }
+  if (command === '2') {
+    await sendBotReply(chatId, 'Go ahead with your question. I will work it out with you, not just throw a random answer at the screen.', profile);
+    return true;
+  }
+  if (command === '3') {
+    await sendBotReply(chatId, 'Trading help selected. Send the pair, timeframe, current price or chart context, and what you are trying to understand. I will separate analysis from risk.', profile);
+    return true;
+  }
+  if (!isOwner && /\b(mjk|junior)\b/i.test(body) && /\b(tell|speak|talk|message|reach|contact|where is|available)\b/i.test(body)) {
+    await notifyHandover(chatId, profile, body);
+    return false; // let Gemini respond in the current personality
+  }
+  return false;
+}
+
+async function processIncomingMessage(message) {
+  if (!message || message.fromMe || message.isStatus) return;
+  const body = trimText(message.body, 2500);
+  if (!body) return; // text-only v1; media is not downloaded or stored
+  const messageId = message.id && (message.id._serialized || message.id.id) ? (message.id._serialized || message.id.id) : '';
+  if (messageId && processedMessageIds.has(messageId)) return;
+  if (messageId) {
+    processedMessageIds.add(messageId);
+    if (processedMessageIds.size > 2500) processedMessageIds.delete(processedMessageIds.values().next().value);
+  }
+  const chatId = String(message.from || '');
+  if (!chatId || chatId === 'status@broadcast') return;
+  let chat = null; let contact = null;
+  try { chat = await message.getChat(); } catch (_) {}
+  try { contact = await message.getContact(); } catch (_) {}
+  const isGroup = Boolean((chat && chat.isGroup) || chatId.endsWith('@g.us'));
+  const senderId = isGroup ? String(message.author || '') : chatId;
+  const senderNumber = normalizeNumber((contact && contact.number) || senderId.split('@')[0]);
+  const name = cleanPhoneLabel((contact && (contact.pushname || contact.name || contact.shortName)) || (chat && chat.name) || (isGroup ? 'Group member' : 'Unknown contact'));
+  const profile = getProfile(chatId, name, senderNumber, isGroup);
+  profile.lastInboundAt = new Date().toISOString();
+  profile.totalIn = (profile.totalIn || 0) + 1;
+  profile.mood = detectMood(body);
+  updateBoredom(profile, body);
+  if (detectGreeting(body)) profile.greetedCount = (profile.greetedCount || 0) + 1;
+  rememberPreferences(profile, body);
+  appendConversation(chatId, 'user', body);
+  updateProfileSummary(chatId, profile);
+  state.metrics.totalMessages += 1;
+  updateDailyIncoming(chatId);
+  saveStateSoon();
+  const logText = body.length > 140 ? body.slice(0, 137) + '...' : body;
+  addLog('message', (isGroup ? '[GROUP] ' : '') + name + ': ' + logText);
+  broadcast('incoming', { chatId, name, text: body, time: profile.lastInboundAt, mood: profile.mood });
+
+  const owner = isOwnerNumber(senderNumber);
+  if (await handleSpecialCommand(message, chatId, profile, senderNumber, owner)) return;
+  if (!allowedToReply(chatId, isGroup)) return;
+  if (!owner && spamIsCoolingDown(chatId)) return;
+  try {
+    const response = await generateReply(chatId, profile, body);
+    await sendBotReply(chatId, response, profile);
+  } catch (error) {
+    if (error && error.code === 'DUPLICATE_REPLY_BLOCKED') {
+      addLog('safety', 'Repeated AI reply blocked for ' + (profile.name || chatId) + '. No message was sent.');
+      return;
+    }
+    state.metrics.aiErrors += 1;
+    saveStateSoon();
+    addLog('error', 'AI reply failed for ' + (profile.name || chatId) + ': ' + error.message);
+    if (waClient && waStatus === 'connected') {
+      const fallback = process.env.GEMINI_API_KEY
+        ? 'My AI engine is having a technical moment. Give me a little space and try that message again.'
+        : 'The AI brain is not connected yet. MJK needs to add the Gemini API key in the dashboard settings before I can answer properly.';
+      try { await sendBotReply(chatId, fallback, profile); } catch (sendError) { addLog('error', 'Fallback reply failed: ' + sendError.message); }
+    }
+  }
+}
+function queueIncomingMessage(message) {
+  const key = String(message && message.from || 'unknown');
+  const previous = chatQueues.get(key) || Promise.resolve();
+  const current = previous.then(() => processIncomingMessage(message)).catch(error => addLog('error', 'Incoming message handler failed: ' + error.message));
+  chatQueues.set(key, current);
+  current.finally(() => { if (chatQueues.get(key) === current) chatQueues.delete(key); });
+}
+
+app.get('/api/chats', requireDashboard, async (req, res) => {
+  let chats = [];
+  if (waClient && waStatus === 'connected') {
+    try {
+      const source = await waClient.getChats();
+      chats = source.map(chat => {
+        const id = chat.id && chat.id._serialized ? chat.id._serialized : '';
+        const profile = state.chatProfiles[id] || {};
+        return {
+          id,
+          name: cleanPhoneLabel(chat.name || profile.name || (chat.id && chat.id.user) || 'Unknown chat'),
+          phone: profile.phone || (chat.id && chat.id.user) || '',
+          isGroup: Boolean(chat.isGroup),
+          unreadCount: Number(chat.unreadCount || 0),
+          timestamp: chat.timestamp || 0,
+          allowed: state.settings.allowChats.includes(id),
+          excluded: state.settings.excludeChats.includes(id),
+          paused: Boolean(profile.paused),
+          totalIn: profile.totalIn || 0,
+          totalOut: profile.totalOut || 0
+        };
+      }).filter(chat => chat.id && !chat.id.includes('status@broadcast'));
+    } catch (error) { addLog('warning', 'Could not list WhatsApp chats: ' + error.message); }
+  }
+  const seen = new Set(chats.map(chat => chat.id));
+  for (const [id, profile] of Object.entries(state.chatProfiles)) {
+    if (!seen.has(id)) chats.push({ id, name: profile.name || id, phone: profile.phone || '', isGroup: Boolean(profile.isGroup), unreadCount: 0, timestamp: Date.parse(profile.lastInboundAt || 0) / 1000, allowed: state.settings.allowChats.includes(id), excluded: state.settings.excludeChats.includes(id), paused: Boolean(profile.paused), totalIn: profile.totalIn || 0, totalOut: profile.totalOut || 0 });
+  }
+  chats.sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
+  res.json({ chats: chats.slice(0, MAX_CONTACTS), connected: waStatus === 'connected', allowListMode: state.settings.allowChats.length > 0 });
+});
+app.post('/api/chats/control', requireDashboard, (req, res) => {
+  const id = trimText(req.body && req.body.id, 180);
+  const action = String(req.body && req.body.action || '');
+  if (!id || id.length > 180 || !/@(c\.us|g\.us|lid)$/.test(id)) return res.status(400).json({ ok: false, error: 'Invalid chat ID.' });
+  const allow = state.settings.allowChats;
+  const exclude = state.settings.excludeChats;
+  if (action === 'allow') {
+    state.settings.allowChats = Array.from(new Set(allow.concat(id))).slice(-MAX_CONTACTS);
+    state.settings.excludeChats = exclude.filter(item => item !== id);
+  } else if (action === 'disallow') state.settings.allowChats = allow.filter(item => item !== id);
+  else if (action === 'exclude') {
+    state.settings.excludeChats = Array.from(new Set(exclude.concat(id))).slice(-MAX_CONTACTS);
+    state.settings.allowChats = allow.filter(item => item !== id);
+  } else if (action === 'unexclude') state.settings.excludeChats = exclude.filter(item => item !== id);
+  else if (action === 'pause' || action === 'resume') {
+    const profile = getProfile(id, '', '', id.endsWith('@g.us'));
+    profile.paused = action === 'pause';
+  } else return res.status(400).json({ ok: false, error: 'Unknown control action.' });
+  saveStateSoon();
+  addLog('settings', 'Chat control changed: ' + action + ' for ' + id);
+  res.json({ ok: true, settings: safeSettings() });
+});
+app.post('/api/chats/clear-allowlist', requireDashboard, (req, res) => {
+  state.settings.allowChats = [];
+  saveStateSoon();
+  addLog('settings', 'Chat allow-list cleared; all non-excluded eligible chats can receive replies.');
+  res.json({ ok: true });
+});
+app.get('/api/chat/:id', requireDashboard, (req, res) => {
+  const id = req.params.id;
+  if (!/@(c\.us|g\.us|lid)$/.test(id)) return res.status(400).json({ ok: false, error: 'Invalid chat ID.' });
+  const profile = getProfile(id, id.split('@')[0], '', id.endsWith('@g.us'));
+  if (!state.conversations[id]) state.conversations[id] = [];
+  res.json({ id, profile, messages: (state.conversations[id] || []).slice(-MAX_MEMORY_MESSAGES) });
+});
+app.delete('/api/chat/:id/memory', requireDashboard, (req, res) => {
+  const id = req.params.id;
+  if (!/@(c\.us|g\.us|lid)$/.test(id)) return res.status(400).json({ ok: false, error: 'Invalid chat ID.' });
+  delete state.conversations[id];
+  if (state.chatProfiles[id]) {
+    state.chatProfiles[id].preferences = [];
+    state.chatProfiles[id].summary = '';
+    state.chatProfiles[id].replyHistory = [];
+    state.chatProfiles[id].greetedCount = 0;
+    state.chatProfiles[id].boredomLevel = 0;
+  }
+  saveStateSoon();
+  addLog('security', 'Local assistant memory cleared for chat ' + id + '. WhatsApp messages themselves were not deleted.');
+  res.json({ ok: true });
+});
+
+app.post('/api/chats/send', requireDashboard, async (req, res) => {
+  const chatId = trimText(req.body && req.body.chatId, 180);
+  const body = stripEmoji(trimText(req.body && req.body.message, 5500));
+  if (!chatId || !/@(c\.us|g\.us|lid)$/.test(chatId) || !body) return res.status(400).json({ ok: false, error: 'Choose a chat and enter a message.' });
+  if (!waClient || waStatus !== 'connected') return res.status(503).json({ ok: false, error: 'WhatsApp is not connected.' });
+  try {
+    await waClient.sendMessage(chatId, body);
+    const profile = getProfile(chatId, '', '', chatId.endsWith('@g.us'));
+    appendConversation(chatId, 'assistant', body);
+    profile.lastOutboundAt = new Date().toISOString();
+    profile.totalOut = (profile.totalOut || 0) + 1;
+    state.metrics.totalReplies += 1;
+    updateDailyReply();
+    saveStateSoon();
+    addLog('operator', 'Manual dashboard reply sent to ' + (profile.name || chatId) + '.');
+    broadcast('reply', { chatId, name: profile.name || chatId, text: body, time: profile.lastOutboundAt });
+    res.json({ ok: true });
+  } catch (error) { res.status(500).json({ ok: false, error: error.message }); }
+});
+
+function dailyReportText() {
+  const today = harareDayKey();
+  if (state.daily.date !== today) return 'MJK ASSISTANT DAILY REPORT — ' + today + '\nNo messages recorded today.';
+  const rows = Object.entries(state.daily.byChat || {}).map(([id, count]) => {
+    const profile = state.chatProfiles[id] || {};
+    return { name: profile.name || id, count };
+  }).sort((a, b) => b.count - a.count).slice(0, 20);
+  const top = rows.length ? rows.map((row, index) => (index + 1) + '. ' + row.name + ' — ' + row.count + ' incoming').join('\n') : 'No active contacts.';
+  return 'MJK ASSISTANT DAILY REPORT — ' + today + '\nIncoming messages: ' + state.daily.incoming + '\nAutomated/manual replies: ' + state.daily.replies + '\nContacts who messaged:\n' + top;
+}
+setInterval(async () => {
+  try {
+    const p = getHarareParts();
+    const today = p.year + '-' + p.month + '-' + p.day;
+    const hour = Number(p.hour);
+    if (!state.settings.dailyDigestEnabled || hour !== Number(state.settings.dailyDigestHour) || state.dailyDigestSent === today) return;
+    if (!ownerChatId() || waStatus !== 'connected') return;
+    const sent = await sendOwnerNotice(dailyReportText());
+    if (sent) { state.dailyDigestSent = today; saveStateSoon(); addLog('success', 'Daily owner report delivered.'); }
+  } catch (error) { addLog('error', 'Daily report scheduler error: ' + error.message); }
+}, 60000).unref();
+
+// Session restoration: LocalAuth only works when DATA_DIR is on durable storage.
+if (fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'))) {
+  setTimeout(() => startWhatsApp('saved-session-restore').catch(() => {}), 2500).unref();
+}
+
+const server = http.createServer(app);
+server.requestTimeout = 30000;
+server.headersTimeout = 35000;
+server.keepAliveTimeout = 65000;
+server.listen(PORT, HOST, () => {
+  console.log('\n' + APP_NAME + ' v' + APP_VERSION + ' is running.');
+  console.log('Dashboard: http://localhost:' + PORT);
+  console.log('Data directory: ' + DATA_DIR);
+  console.log('Gemini configured: ' + Boolean(process.env.GEMINI_API_KEY));
+  console.log('WhatsApp session folder: ' + AUTH_DIR);
+  addLog('success', 'MJK Assistant HTTP server started on port ' + PORT + '.');
+});
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log('[MJK] ' + signal + ' received; shutting down cleanly.');
+  intentionalDisconnect = true;
+  clearReconnectTimer();
+  try { if (waClient) await waClient.destroy(); } catch (_) {}
+  saveStateNow();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 8000).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('uncaughtException', error => {
+  console.error('[MJK] Uncaught exception:', error);
+  addLog('error', 'Uncaught exception: ' + error.message);
+  // Do not silently continue after an unknown state-corrupting exception.
+  shutdown('uncaughtException');
+});
+process.on('unhandledRejection', reason => {
+  const error = reason instanceof Error ? reason : new Error(String(reason));
+  console.error('[MJK] Unhandled rejection:', error);
+  addLog('error', 'Unhandled rejection: ' + error.message);
+});
+
+const DASHBOARD_HTML = String.raw`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#05070b"><title>MJK Assistant — Control Room</title>
+<style>
+:root{--bg:#05070b;--panel:#0b111a;--panel2:#0e1722;--line:rgba(130,170,210,.13);--muted:#7f91a6;--text:#edf4fc;--red:#e32636;--blue:#28a7ff;--cyan:#75d2ff;--green:#42dc9b;--radius:18px;--shadow:0 16px 50px rgba(0,0,0,.32)}
+*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}body{overflow-x:hidden}button,input,textarea,select{font:inherit}button{cursor:pointer}#ambient{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;opacity:.82}#login{position:relative;z-index:2;min-height:100vh;display:grid;place-items:center;padding:22px;background:radial-gradient(ellipse at 50% 30%,rgba(20,89,139,.2),transparent 53%)}.login-card{width:min(430px,100%);background:rgba(10,16,25,.94);border:1px solid rgba(81,166,226,.23);border-radius:24px;padding:30px;box-shadow:0 24px 90px rgba(0,0,0,.5);backdrop-filter:blur(20px)}.brand-mark{display:flex;align-items:center;gap:12px}.mark{width:42px;height:42px;border:1px solid rgba(40,167,255,.55);border-radius:13px;display:grid;place-items:center;color:var(--blue);font-size:17px;font-weight:900;box-shadow:inset 0 0 25px rgba(40,167,255,.1),0 0 25px rgba(40,167,255,.13)}.brand-name{font-weight:900;letter-spacing:.12em;font-size:14px}.brand-sub{font-size:10px;color:var(--muted);letter-spacing:.19em;margin-top:3px}.login-title{font-size:28px;line-height:1.08;font-weight:850;margin:36px 0 8px}.muted{color:var(--muted)}.small{font-size:12px}.field{display:flex;flex-direction:column;gap:8px;margin:18px 0}.field label{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:#a9bbce;font-weight:800}.field input,.field textarea,.field select,.control-input{background:#080e16;border:1px solid rgba(125,165,204,.2);border-radius:12px;padding:13px 14px;color:var(--text);outline:none;width:100%;min-width:0}.field input:focus,.field textarea:focus,.field select:focus,.control-input:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(40,167,255,.11)}.btn{border:1px solid rgba(55,166,244,.45);background:linear-gradient(135deg,rgba(29,123,185,.95),rgba(16,68,111,.95));color:white;padding:12px 17px;border-radius:12px;font-size:11px;font-weight:900;letter-spacing:.1em;text-transform:uppercase;box-shadow:0 6px 24px rgba(31,139,210,.12);transition:transform .15s,filter .15s,border-color .15s}.btn:hover{filter:brightness(1.15);border-color:rgba(100,205,255,.8)}.btn:active{transform:scale(.97)}.btn.red{background:linear-gradient(135deg,#d92739,#7f1724);border-color:rgba(255,70,87,.6)}.btn.ghost{background:rgba(15,26,39,.8);border-color:var(--line);box-shadow:none}.btn.green{background:linear-gradient(135deg,#137d5b,#0b493d);border-color:rgba(66,220,155,.42)}.btn:disabled{opacity:.45;cursor:not-allowed}.full{width:100%}.hidden{display:none!important}.error{color:#ff8c98;font-size:12px;margin-top:12px;min-height:16px}
+#app{position:relative;z-index:1;min-height:100vh;display:grid;grid-template-columns:250px minmax(0,1fr)}.sidebar{border-right:1px solid var(--line);background:rgba(6,10,16,.86);backdrop-filter:blur(20px);min-height:100vh;padding:23px 15px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh;z-index:5}.side-brand{padding:0 8px 25px;border-bottom:1px solid var(--line)}.side-nav{display:flex;flex-direction:column;gap:6px;margin-top:22px}.nav-btn{display:flex;align-items:center;gap:12px;text-align:left;width:100%;padding:12px 13px;border-radius:11px;border:1px solid transparent;background:transparent;color:#9aabbe;font-size:12px;font-weight:700;letter-spacing:.02em}.nav-btn .nav-ico{width:20px;height:20px;display:grid;place-items:center;color:#7799b8;font-size:15px}.nav-btn:hover{background:rgba(40,167,255,.06);color:white}.nav-btn.active{background:linear-gradient(90deg,rgba(40,167,255,.14),rgba(40,167,255,.025));border-color:rgba(40,167,255,.17);color:white}.nav-btn.active .nav-ico{color:var(--blue)}.side-bottom{margin-top:auto;border-top:1px solid var(--line);padding:16px 7px 0}.owner-chip{display:flex;align-items:center;gap:10px}.owner-avatar{width:34px;height:34px;display:grid;place-items:center;background:rgba(227,38,54,.16);border:1px solid rgba(227,38,54,.3);border-radius:50%;font-weight:900;color:#ff7582;font-size:11px}.main{min-width:0;padding:22px 26px 40px;max-width:1700px;width:100%;margin:0 auto}.topbar{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:23px}.eyebrow{font-size:10px;text-transform:uppercase;letter-spacing:.2em;color:var(--blue);font-weight:900}.page-title{font-size:23px;font-weight:850;letter-spacing:-.03em;margin:5px 0 0}.top-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.status-pill{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:100px;padding:8px 12px;background:rgba(9,17,27,.75);font-size:10px;font-weight:900;letter-spacing:.1em;color:#aab8c8;text-transform:uppercase}.status-dot{width:7px;height:7px;background:#687586;border-radius:50%;box-shadow:0 0 0 4px rgba(104,117,134,.12)}.status-dot.online{background:var(--green);box-shadow:0 0 0 4px rgba(66,220,155,.12),0 0 13px rgba(66,220,155,.8);animation:pulse 1.8s infinite}.status-dot.offline{background:var(--red);box-shadow:0 0 0 4px rgba(227,38,54,.11)}@keyframes pulse{50%{box-shadow:0 0 0 7px rgba(66,220,155,0),0 0 20px rgba(66,220,155,.9)}}.content{min-height:65vh}.grid{display:grid;gap:15px}.stats-grid{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px}.panel{background:linear-gradient(145deg,rgba(15,24,36,.93),rgba(8,14,22,.96));border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);min-width:0}.stat-card{padding:17px 18px;position:relative;overflow:hidden}.stat-card:after{content:"";position:absolute;right:-30px;top:-50px;width:110px;height:110px;border-radius:50%;background:rgba(40,167,255,.05);filter:blur(2px)}.stat-label{font-size:10px;color:#8da1b7;text-transform:uppercase;letter-spacing:.14em;font-weight:850}.stat-number{font-size:29px;font-weight:900;letter-spacing:-.05em;margin-top:10px}.stat-foot{font-size:10px;color:#73869b;margin-top:3px}.hero{position:relative;min-height:360px;overflow:hidden;padding:24px;display:grid;grid-template-columns:1.1fr .9fr;align-items:center;background:radial-gradient(ellipse at 70% 50%,rgba(20,104,157,.2),transparent 49%),linear-gradient(130deg,#0b1521,#070b12 70%)}.hero-copy{position:relative;z-index:2;max-width:560px}.hero h2{font-size:clamp(30px,4.7vw,56px);letter-spacing:-.065em;line-height:.99;margin:15px 0}.hero h2 span{color:var(--blue);text-shadow:0 0 30px rgba(40,167,255,.35)}.hero p{color:#91a3b7;font-size:13px;line-height:1.65;max-width:480px}.hero-orbit{position:relative;min-height:320px;display:grid;place-items:center}.globe{width:220px;height:220px;border-radius:50%;border:1px solid rgba(107,188,238,.2);box-shadow:inset 0 0 40px rgba(40,167,255,.08),0 0 75px rgba(40,167,255,.12);position:relative;animation:float 7s ease-in-out infinite}.globe:before,.globe:after{content:"";position:absolute;inset:13px;border:1px solid rgba(40,167,255,.19);border-radius:50%;transform:rotateX(68deg)}.globe:after{transform:rotateY(68deg)}.globe canvas{width:100%;height:100%;position:absolute;inset:0}.orbit-ring{position:absolute;width:295px;height:110px;border:1px solid rgba(40,167,255,.23);border-radius:50%;transform:rotate(-25deg);animation:orbit 14s linear infinite}.orbit-ring.two{width:310px;height:135px;transform:rotate(58deg);border-color:rgba(227,38,54,.18);animation-direction:reverse}.orbit-tag{position:absolute;padding:7px 10px;background:rgba(5,13,21,.82);border:1px solid rgba(40,167,255,.28);border-radius:8px;color:#c4eaff;font-size:9px;font-weight:900;letter-spacing:.11em;box-shadow:0 0 22px rgba(40,167,255,.1);animation:float 5s ease-in-out infinite}.orbit-tag.redtag{border-color:rgba(227,38,54,.35);color:#ff929b}.tag-a{top:30px;right:12%}.tag-b{bottom:44px;left:4%;animation-delay:-2s}.tag-c{top:50%;right:0;animation-delay:-3s}@keyframes float{50%{transform:translateY(-9px)}}@keyframes orbit{to{transform:rotate(335deg)}}.connected-glow .globe{border-color:rgba(66,220,155,.48);box-shadow:inset 0 0 50px rgba(66,220,155,.11),0 0 90px rgba(66,220,155,.15)}.hero-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:22px}.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:22px 0 13px}.section-title{font-size:11px;letter-spacing:.17em;font-weight:900;text-transform:uppercase}.section-note{color:var(--muted);font-size:11px}.two-col{grid-template-columns:1.15fr .85fr}.panel-pad{padding:19px}.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:15px}.panel-title{font-size:13px;font-weight:850}.connection-body{display:flex;align-items:center;gap:18px;flex-wrap:wrap}.connection-emblem{width:66px;height:66px;border-radius:50%;border:1px solid var(--line);display:grid;place-items:center;color:var(--muted);font-size:25px;background:rgba(0,0,0,.16)}.connection-emblem.online{color:var(--green);border-color:rgba(66,220,155,.4);box-shadow:0 0 26px rgba(66,220,155,.11)}.qr-img{width:210px;height:210px;background:white;border-radius:14px;padding:9px;display:block}.qr-wrap{display:flex;flex-direction:column;align-items:center;gap:10px;padding:18px;background:rgba(1,5,10,.45);border:1px dashed rgba(112,159,203,.22);border-radius:15px}.qr-placeholder{width:210px;height:210px;border-radius:14px;border:1px dashed rgba(112,159,203,.3);display:grid;place-items:center;color:#71859b;text-align:center;font-size:11px;padding:20px}.chat-list{display:flex;flex-direction:column;gap:8px}.chat-row{display:flex;align-items:center;gap:11px;padding:11px;border:1px solid transparent;border-radius:12px;background:rgba(255,255,255,.018);cursor:pointer}.chat-row:hover{border-color:rgba(40,167,255,.22);background:rgba(40,167,255,.045)}.chat-avatar{width:36px;height:36px;border-radius:11px;background:linear-gradient(145deg,rgba(40,167,255,.19),rgba(227,38,54,.13));display:grid;place-items:center;color:#a9dfff;font-size:11px;font-weight:900;flex:none}.chat-row-main{min-width:0;flex:1}.chat-name{font-size:12px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.chat-meta{font-size:10px;color:var(--muted);margin-top:4px}.tag{font-size:9px;text-transform:uppercase;letter-spacing:.1em;font-weight:900;padding:5px 7px;border-radius:6px;border:1px solid var(--line);color:#9caec1}.tag.green{color:var(--green);border-color:rgba(66,220,155,.23)}.tag.red{color:#ff7c87;border-color:rgba(227,38,54,.23)}.tag.blue{color:var(--blue);border-color:rgba(40,167,255,.23)}.empty{padding:30px 15px;text-align:center;color:#71849a;font-size:12px;border:1px dashed var(--line);border-radius:13px}.tool-row{display:flex;gap:9px;flex-wrap:wrap}.toggle-row{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:13px 0;border-bottom:1px solid var(--line)}.toggle-row:last-child{border-bottom:0}.toggle-label{font-size:12px;font-weight:750}.toggle-help{font-size:10px;color:var(--muted);margin-top:4px;line-height:1.45}.switch{position:relative;width:43px;height:24px;flex:none}.switch input{opacity:0;width:0;height:0}.slider{position:absolute;inset:0;border-radius:30px;background:#263446;transition:.2s;border:1px solid rgba(255,255,255,.08)}.slider:before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;background:#93a2b4;border-radius:50%;transition:.2s}.switch input:checked+.slider{background:#0d614b;border-color:rgba(66,220,155,.4)}.switch input:checked+.slider:before{transform:translateX(19px);background:#8affcb}.table-wrap{overflow:auto}.data-table{width:100%;border-collapse:collapse;min-width:560px}.data-table th{text-align:left;font-size:9px;text-transform:uppercase;letter-spacing:.14em;color:#72869d;padding:11px;border-bottom:1px solid var(--line)}.data-table td{padding:12px 11px;border-bottom:1px solid rgba(130,170,210,.08);font-size:11px;color:#c7d3e0;vertical-align:middle}.data-table tr:last-child td{border-bottom:0}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}.log-level{font-size:9px;font-weight:900;letter-spacing:.08em;text-transform:uppercase;color:var(--blue)}.log-level.error{color:#ff7b86}.log-level.success{color:var(--green)}.log-level.warning{color:#ffbd66}.chat-layout{display:grid;grid-template-columns:minmax(220px,.75fr) minmax(0,1.45fr);gap:14px;min-height:560px}.chat-picker{padding:13px;max-height:680px;overflow:auto}.chat-thread{display:flex;flex-direction:column;min-height:560px}.thread-head{padding:15px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px}.thread-messages{padding:15px;flex:1;overflow:auto;display:flex;flex-direction:column;gap:10px;max-height:520px}.bubble{max-width:min(82%,620px);padding:10px 12px;border-radius:13px;font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}.bubble.in{align-self:flex-start;background:#111d2b;border:1px solid rgba(105,147,190,.15);border-top-left-radius:4px}.bubble.out{align-self:flex-end;background:rgba(15,89,136,.28);border:1px solid rgba(40,167,255,.2);border-top-right-radius:4px}.bubble-time{font-size:9px;color:#8194a8;margin-top:6px}.thread-compose{padding:12px;border-top:1px solid var(--line);display:flex;gap:8px}.thread-compose textarea{flex:1;resize:vertical;min-height:44px;max-height:110px;background:#080e16;border:1px solid var(--line);border-radius:10px;padding:11px;color:var(--text);outline:none}.teach-list{display:flex;flex-direction:column;gap:9px;margin-top:17px}.teach-item{padding:14px;border:1px solid var(--line);border-radius:12px;background:rgba(0,0,0,.12)}.teach-q{font-size:12px;font-weight:850}.teach-a{font-size:11px;color:#9cabbc;white-space:pre-wrap;line-height:1.5;margin-top:7px}.teach-tools{display:flex;justify-content:flex-end;margin-top:10px}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}.notice{padding:12px 14px;border:1px solid rgba(40,167,255,.18);background:rgba(40,167,255,.055);border-radius:12px;font-size:11px;color:#a8c6df;line-height:1.55}.notice.warn{border-color:rgba(227,38,54,.25);background:rgba(227,38,54,.06);color:#e2b1b7}.toast{position:fixed;bottom:20px;right:20px;z-index:20;background:#0e1a28;border:1px solid rgba(40,167,255,.35);color:#e9f6ff;padding:12px 15px;border-radius:12px;box-shadow:var(--shadow);font-size:12px;max-width:min(360px,90vw);opacity:0;transform:translateY(10px);pointer-events:none;transition:.22s}.toast.show{opacity:1;transform:translateY(0)}.mobile-menu{display:none}.mobile-brand{display:none}.bottom-nav{display:none}.divider{height:1px;background:var(--line);margin:17px 0}.metric-line{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#9aaabe;padding:8px 0;border-bottom:1px solid rgba(130,170,210,.07)}.metric-line strong{color:#eaf4ff}.pill-row{display:flex;gap:6px;flex-wrap:wrap}.checkbox-line{display:flex;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid rgba(130,170,210,.08)}.checkbox-line input{accent-color:var(--blue);width:15px;height:15px}.checkbox-line .chat-info{flex:1;min-width:0}.checkbox-line .chat-info b{display:block;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.checkbox-line .chat-info small{display:block;color:var(--muted);font-size:9px;margin-top:3px}.search{max-width:340px}.search input{width:100%;background:#080e16;border:1px solid var(--line);padding:10px 12px;border-radius:10px;color:var(--text);outline:none;font-size:11px}
+@media(max-width:1050px){#app{grid-template-columns:210px minmax(0,1fr)}.main{padding:19px}.hero{grid-template-columns:1fr .8fr}.globe{width:190px;height:190px}.orbit-ring{width:260px}.stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:760px){#app{display:block}.sidebar{position:fixed;left:-260px;top:0;width:245px;transition:left .22s;box-shadow:var(--shadow)}.sidebar.open{left:0}.main{padding:15px 13px 86px}.topbar{margin-bottom:16px;align-items:flex-start}.topbar .page-title{font-size:19px}.top-actions{justify-content:flex-end}.top-actions .status-pill{display:none}.mobile-menu{display:inline-flex}.hero{grid-template-columns:1fr;min-height:470px;padding:20px}.hero-copy{z-index:3}.hero-orbit{position:absolute;right:-20px;bottom:0;width:100%;height:280px;opacity:.7}.globe{width:170px;height:170px}.orbit-ring{width:240px}.hero p{max-width:95%}.stats-grid{gap:9px}.stat-card{padding:14px}.stat-number{font-size:24px}.two-col{grid-template-columns:1fr}.chat-layout{grid-template-columns:1fr;min-height:0}.chat-picker{max-height:220px}.chat-thread{min-height:460px}.thread-messages{max-height:370px}.form-grid{grid-template-columns:1fr}.bottom-nav{position:fixed;bottom:0;left:0;right:0;z-index:8;display:flex;justify-content:space-around;gap:2px;padding:8px 5px calc(8px + env(safe-area-inset-bottom));background:rgba(5,9,15,.96);border-top:1px solid var(--line);backdrop-filter:blur(15px)}.bottom-nav button{border:0;background:transparent;color:#7f91a6;font-size:9px;font-weight:800;padding:5px;display:flex;flex-direction:column;align-items:center;gap:4px}.bottom-nav button.active{color:var(--blue)}.bottom-nav span{font-size:15px}.connection-body{align-items:flex-start}.qr-img,.qr-placeholder{width:190px;height:190px}.section-head{margin-top:17px}.mobile-brand{display:flex;align-items:center;gap:8px}.mobile-brand .mark{width:34px;height:34px}.top-left{display:flex;align-items:center;gap:9px}}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.001ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<canvas id="ambient"></canvas>
+<div id="login">
+  <div class="login-card">
+    <div class="brand-mark"><div class="mark">M</div><div><div class="brand-name">MJK ASSISTANT</div><div class="brand-sub">PRIVATE CONTROL ROOM</div></div></div>
+    <div class="login-title">Command access<span style="color:var(--blue)">.</span></div>
+    <div class="muted small">Secure dashboard sign-in. Your WhatsApp session and AI controls are protected behind this login.</div>
+    <div class="field"><label>Dashboard password</label><input id="loginPassword" type="password" autocomplete="current-password" placeholder="Enter your private password"></div>
+    <button class="btn full" id="loginButton">Unlock dashboard</button>
+    <div class="error" id="loginError"></div>
+    <div class="divider"></div><div class="small muted">MJK / JUNIOR · HARARE · PRIVATE INSTANCE</div>
+  </div>
+</div>
+<div id="app" class="hidden">
+  <aside class="sidebar" id="sidebar">
+    <div class="side-brand"><div class="brand-mark"><div class="mark">M</div><div><div class="brand-name">MJK ASSISTANT</div><div class="brand-sub">AI CONTROL SYSTEM</div></div></div></div>
+    <nav class="side-nav" id="sideNav">
+      <button class="nav-btn active" data-page="dashboard"><span class="nav-ico">◈</span>Dashboard</button>
+      <button class="nav-btn" data-page="chats"><span class="nav-ico">▤</span>Live Chats</button>
+      <button class="nav-btn" data-page="teach"><span class="nav-ico">＋</span>Teach Bot</button>
+      <button class="nav-btn" data-page="controls"><span class="nav-ico">⌘</span>Chats Control</button>
+      <button class="nav-btn" data-page="settings"><span class="nav-ico">⚙</span>Settings</button>
+      <button class="nav-btn" data-page="logs"><span class="nav-ico">≡</span>System Logs</button>
+      <button class="nav-btn" data-page="stats"><span class="nav-ico">▥</span>Statistics</button>
+    </nav>
+    <div class="side-bottom"><div class="owner-chip"><div class="owner-avatar">MJK</div><div><div style="font-size:11px;font-weight:850">Junior / Owner</div><div class="small muted">Administrator</div></div></div><button class="nav-btn" id="logoutButton" style="margin-top:13px;padding-left:8px"><span class="nav-ico">↪</span>Lock dashboard</button></div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <div class="top-left"><button class="btn ghost mobile-menu" id="menuButton">MENU</button><div><div class="eyebrow">MJK / PRIVATE AI SYSTEM</div><div class="page-title" id="pageTitle">Command dashboard</div></div></div>
+      <div class="top-actions"><div class="status-pill"><i class="status-dot" id="topDot"></i><span id="topStatus">DISCONNECTED</span></div><button class="btn ghost" id="topBotToggle">BOT ON</button><button class="btn" id="topConnect">CONNECT</button></div>
+    </header>
+    <section class="content" id="content"></section>
+  </main>
+  <nav class="bottom-nav" id="bottomNav"><button class="active" data-page="dashboard"><span>◈</span>Home</button><button data-page="chats"><span>▤</span>Chats</button><button data-page="teach"><span>＋</span>Teach</button><button data-page="controls"><span>⌘</span>Controls</button><button data-page="settings"><span>⚙</span>Settings</button></nav>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(function(){
+'use strict';
+var $=function(id){return document.getElementById(id)};
+var currentPage='dashboard',overview=null,chatList=[],selectedChat='',toastTimer=null,eventSource=null,allowSound=false,ambientFrame=0,ambientConnected=false;
+var pageTitles={dashboard:'Command dashboard',chats:'Live conversations',teach:'Teach the brain',controls:'Chat access control',settings:'System settings',logs:'System logs',stats:'Performance analytics'};
+function esc(value){return String(value==null?'':value).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function prettyDate(value){if(!value)return '—';var d=new Date(value);if(isNaN(d.getTime()))return '—';return d.toLocaleString()}
+function duration(seconds){seconds=Math.max(0,Number(seconds)||0);var d=Math.floor(seconds/86400),h=Math.floor(seconds%86400/3600),m=Math.floor(seconds%3600/60);return (d?d+'d ':'')+h+'h '+m+'m'}
+function toast(message){var node=$('toast');node.textContent=message;node.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(function(){node.classList.remove('show')},3200)}
+async function api(url,options){options=options||{};options.credentials='same-origin';options.headers=Object.assign({'Content-Type':'application/json'},options.headers||{});var response=await fetch(url,options);var data={};try{data=await response.json()}catch(_){}if(response.status===401){showLogin();throw new Error('Dashboard session expired. Sign in again.')}if(!response.ok||data.ok===false)throw new Error(data.error||('Request failed: '+response.status));return data}
+function showLogin(){ $('app').classList.add('hidden');$('login').classList.remove('hidden');if(eventSource){eventSource.close();eventSource=null} }
+function showApp(){ $('login').classList.add('hidden');$('app').classList.remove('hidden');connectEvents();refreshOverview();renderPage(); }
+async function checkAuth(){try{var result=await api('/api/auth/check',{method:'GET',headers:{}});if(result.authenticated)showApp();else showLogin()}catch(_){showLogin()}}
+$('loginButton').addEventListener('click',login);$('loginPassword').addEventListener('keydown',function(e){if(e.key==='Enter')login()});
+async function login(){var password=$('loginPassword').value; $('loginError').textContent='';try{await api('/api/auth/login',{method:'POST',body:JSON.stringify({password:password})});$('loginPassword').value='';showApp()}catch(error){$('loginError').textContent=error.message}}
+$('logoutButton').addEventListener('click',async function(){try{await api('/api/auth/logout',{method:'POST',body:'{}'})}catch(_){}showLogin()});
+$('menuButton').addEventListener('click',function(){$('sidebar').classList.toggle('open')});
+function setPage(page){currentPage=page;$('pageTitle').textContent=pageTitles[page]||'MJK Assistant';document.querySelectorAll('[data-page]').forEach(function(button){button.classList.toggle('active',button.getAttribute('data-page')===page)});$('sidebar').classList.remove('open');renderPage()}
+document.addEventListener('click',function(event){var nav=event.target.closest('[data-page]');if(nav){setPage(nav.getAttribute('data-page'))}});
+$('topConnect').addEventListener('click',function(){setPage('dashboard');connectWhatsApp()});
+$('topBotToggle').addEventListener('click',toggleBot);
+function connectEvents(){if(eventSource)return;eventSource=new EventSource('/api/events');eventSource.addEventListener('state',function(){refreshOverview();if(currentPage==='dashboard')renderPage()});eventSource.addEventListener('incoming',function(event){var data=JSON.parse(event.data||'{}');toast('New message: '+(data.name||'contact'));notifyNewMessage(data);if(currentPage==='chats')loadChats()});eventSource.addEventListener('reply',function(){if(currentPage==='chats')loadThread(selectedChat)});eventSource.addEventListener('knowledge',function(){if(currentPage==='teach')loadKnowledge()});eventSource.addEventListener('log',function(){if(currentPage==='logs')loadLogs()});eventSource.onerror=function(){/* EventSource retries automatically. */};}
+function notifyNewMessage(data){if(overview&&overview.settings&&overview.settings.notificationsEnabled&&allowSound){try{var AC=window.AudioContext||window.webkitAudioContext;if(AC){var ctx=new AC(),osc=ctx.createOscillator(),gain=ctx.createGain();osc.frequency.value=780;gain.gain.value=.035;osc.connect(gain);gain.connect(ctx.destination);osc.start();osc.stop(ctx.currentTime+.09);osc.onended=function(){ctx.close()}}}catch(_){}}if(overview&&overview.settings&&overview.settings.notificationsEnabled&&'Notification'in window&&Notification.permission==='granted'&&document.hidden){new Notification('MJK Assistant — new message',{body:(data.name||'A contact')+' sent a message.'})}}
+async function refreshOverview(){try{overview=await api('/api/overview',{method:'GET'});updateHeader();}catch(error){console.warn(error.message)}}
+function updateHeader(){if(!overview)return;var wa=overview.whatsapp||{},connected=wa.connected;ambientConnected=Boolean(connected);$('topDot').className='status-dot '+(connected?'online':'offline');$('topStatus').textContent=connected?'CONNECTED':String(wa.status||'DISCONNECTED').replace(/_/g,' ').toUpperCase();$('topConnect').textContent=connected?'CONNECTED':'CONNECT';$('topConnect').classList.toggle('green',connected);$('topBotToggle').textContent=overview.settings.botEnabled?'BOT ON':'BOT OFF';$('topBotToggle').classList.toggle('red',overview.settings.botEnabled);$('topBotToggle').classList.toggle('green',!overview.settings.botEnabled)}
+async function connectWhatsApp(){try{toast('Starting WhatsApp connection…');await api('/api/whatsapp/connect',{method:'POST',body:'{}'});await refreshOverview();setPage('dashboard');}catch(error){toast(error.message);await refreshOverview()}}
+async function disconnectWhatsApp(){if(!confirm('Log out this WhatsApp Web session? You will need to scan a new QR code.'))return;try{await api('/api/whatsapp/disconnect',{method:'POST',body:'{}'});await refreshOverview();renderPage();toast('WhatsApp session logged out.')}catch(error){toast(error.message)}}
+async function toggleBot(){if(!overview)await refreshOverview();var next=!(overview&&overview.settings&&overview.settings.botEnabled);try{await api('/api/settings',{method:'PATCH',body:JSON.stringify({botEnabled:next})});await refreshOverview();if(currentPage==='dashboard')renderPage();toast(next?'Bot enabled.':'Bot paused globally.')}catch(error){toast(error.message)}}
+function statCard(label,value,foot){return '<div class="panel stat-card"><div class="stat-label">'+esc(label)+'</div><div class="stat-number">'+esc(value)+'</div><div class="stat-foot">'+esc(foot)+'</div></div>'}
+function renderDashboard(){var wa=overview?overview.whatsapp:{};var metrics=overview?overview.metrics:{};var settings=overview?overview.settings:{};var connected=Boolean(wa&&wa.connected);var status=wa&&wa.status?String(wa.status).replace(/_/g,' ').toUpperCase():'DISCONNECTED';var qr=wa&&wa.qr?'<img class="qr-img" alt="WhatsApp login QR code" src="'+esc(wa.qr)+'">':'<div class="qr-placeholder">'+(status==='CONNECTED'?'This device is already linked.':'QR code appears here when you start the connection.')+'</div>';
+$('content').innerHTML='<div class="grid stats-grid">'+statCard('Total messages',metrics.totalMessages||0,'Inbound messages received')+statCard('Replies sent',metrics.totalReplies||0,'AI and operator replies')+statCard('Active chats',metrics.activeChats||0,'Contacts active in 30 days')+statCard('System uptime',duration(overview?overview.uptimeSeconds:0),'Current server process')+'</div>'+
+'<div class="panel hero '+(connected?'connected-glow':'')+'"><div class="hero-copy"><div class="eyebrow">PERSONAL AI / WHATSAPP BRIDGE</div><h2>Quiet control.<br><span>Sharp intelligence.</span></h2><p>MJK Assistant runs as a private AI sidekick, keeps conversation context, learns facts you teach it, and hands a chat back to you when a human is needed.</p><div class="pill-row"><span class="tag '+(connected?'green':'red')+'">'+esc(status)+'</span><span class="tag '+(settings.botEnabled?'blue':'red')+'">BOT '+(settings.botEnabled?'ENABLED':'PAUSED')+'</span><span class="tag">GEMINI '+(settings.geminiConfigured?'READY':'NOT SET')+'</span></div><div class="hero-actions"><button class="btn '+(connected?'green':'')+'" id="heroConnect">'+(connected?'WHATSAPP CONNECTED':'CONNECT NUMBER')+'</button><button class="btn red" id="heroDisconnect" '+(connected?'':'disabled')+'>DISCONNECT</button><button class="btn ghost" id="heroBot">'+(settings.botEnabled?'BOT OFF':'BOT ON')+'</button></div></div><div class="hero-orbit"><div class="orbit-ring"></div><div class="orbit-ring two"></div><div class="globe"><canvas id="globeCanvas"></canvas></div><div class="orbit-tag tag-a">AI CORE / '+(settings.geminiConfigured?'ONLINE':'STANDBY')+'</div><div class="orbit-tag redtag tag-b">MJK / PRIVATE</div><div class="orbit-tag tag-c">WHATSAPP / '+(connected?'LIVE':'IDLE')+'</div><div class="orbit-tag redtag" style="left:18%;top:22%;animation-delay:-1.4s">GOLD / XAUUSD</div><div class="orbit-tag" style="right:16%;bottom:13%;animation-delay:-2.2s">BUY / SELL</div><div class="orbit-tag redtag" style="left:42%;bottom:2%;animation-delay:-3.1s">M1 / M5</div></div></div>'+
+'<div class="section-head"><div class="section-title">Connection status</div><div class="section-note">The server keeps running without the dashboard tab open.</div></div>'+
+'<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">WhatsApp bridge</div><span class="tag '+(connected?'green':'red')+'">'+esc(status)+'</span></div><div class="connection-body"><div class="connection-emblem '+(connected?'online':'')+'">◉</div><div style="flex:1;min-width:170px"><div style="font-size:15px;font-weight:850">'+(connected?'Account linked':'Waiting for connection')+'</div><div class="small muted" style="margin-top:5px">'+(connected?'Account ending in '+esc(wa.account||'linked'):'Start the connection and scan the QR from WhatsApp → Linked devices.')+'</div><div class="small muted" style="margin-top:8px">Session persistence: '+(wa.sessionSaved?'saved on this server':'not paired yet')+'</div></div></div><div class="divider"></div><div class="small muted">Status is managed by the server. Closing this dashboard does not stop the Node.js process.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">QR authentication</div><span class="tag">SCAN ONCE</span></div><div class="qr-wrap">'+qr+'<div class="small muted">Open WhatsApp on your phone → Linked devices → Link a device.</div><button class="btn full" id="qrConnect">'+(connected?'REFRESH STATUS':'GENERATE QR CODE')+'</button></div></div></div>'+
+'<div class="section-head"><div class="section-title">Recent contacts</div><button class="btn ghost" id="goChats">OPEN LIVE CHATS</button></div><div class="panel panel-pad"><div id="recentChats" class="chat-list">'+recentChatsHtml()+'</div></div>';
+$('heroConnect').addEventListener('click',connectWhatsApp);$('qrConnect').addEventListener('click',connectWhatsApp);$('heroDisconnect').addEventListener('click',disconnectWhatsApp);$('heroBot').addEventListener('click',toggleBot);$('goChats').addEventListener('click',function(){setPage('chats')});drawGlobe(connected);}
+function initAmbient(){var canvas=$('ambient');if(!canvas||canvas.getAttribute('data-ready')==='1')return;canvas.setAttribute('data-ready','1');var ctx=canvas.getContext('2d'),w=0,h=0,dpr=1,particles=[];function resize(){w=window.innerWidth;h=window.innerHeight;dpr=Math.min(window.devicePixelRatio||1,1.35);canvas.width=Math.floor(w*dpr);canvas.height=Math.floor(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);var count=w<700?28:55;particles=[];for(var i=0;i<count;i++)particles.push({x:Math.random()*w,y:Math.random()*h,vx:(Math.random()-.5)*.22,vy:(Math.random()-.5)*.22,r:.5+Math.random()*1.2})}function frame(){ctx.clearRect(0,0,w,h);var speed=ambientConnected?1.8:0.75;for(var i=0;i<particles.length;i++){var p=particles[i];p.x+=p.vx*speed;p.y+=p.vy*speed;if(p.x<0)p.x=w;if(p.x>w)p.x=0;if(p.y<0)p.y=h;if(p.y>h)p.y=0;ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,Math.PI*2);ctx.fillStyle=ambientConnected?'rgba(66,220,155,.56)':'rgba(68,149,205,.42)';ctx.fill();for(var j=i+1;j<particles.length;j++){var q=particles[j],dx=p.x-q.x,dy=p.y-q.y,dist=dx*dx+dy*dy;if(dist<10500){ctx.beginPath();ctx.moveTo(p.x,p.y);ctx.lineTo(q.x,q.y);ctx.strokeStyle=ambientConnected?'rgba(66,220,155,'+(0.11*(1-dist/10500))+')':'rgba(40,167,255,'+(0.085*(1-dist/10500))+')';ctx.lineWidth=.6;ctx.stroke()}}}ambientFrame=requestAnimationFrame(frame)}resize();window.addEventListener('resize',resize,{passive:true});frame()}
+function recentChatsHtml(){var rows=overview&&overview.recentChats||[];if(!rows.length)return '<div class="empty">No WhatsApp conversations recorded yet.</div>';return rows.map(function(chat){return '<div class="chat-row" data-open-chat="'+esc(chat.id)+'"><div class="chat-avatar">'+esc((chat.name||'?').slice(0,2).toUpperCase())+'</div><div class="chat-row-main"><div class="chat-name">'+esc(chat.name)+'</div><div class="chat-meta">'+esc(prettyDate(chat.lastInboundAt))+' · '+esc(chat.totalIn||0)+' messages · mood '+esc(chat.mood||'unknown')+'</div></div><span class="tag '+(chat.paused?'red':'green')+'">'+(chat.paused?'PAUSED':'ACTIVE')+'</span></div>'}).join('')}
+function drawGlobe(connected){var canvas=$('globeCanvas');if(!canvas)return;var ctx=canvas.getContext('2d');var w=canvas.clientWidth,h=canvas.clientHeight,dpr=Math.min(window.devicePixelRatio||1,1.6);canvas.width=Math.floor(w*dpr);canvas.height=Math.floor(h*dpr);ctx.scale(dpr,dpr);var dots=[];var count=180;for(var i=0;i<count;i++){var y=1-(i/(count-1))*2;var radius=Math.sqrt(1-y*y);var angle=Math.PI*(3-Math.sqrt(5))*i;dots.push({x:Math.cos(angle)*radius,y:y,z:Math.sin(angle)*radius})}var rotation=0;var stopped=false;function frame(){if(!document.body.contains(canvas)||stopped)return;ctx.clearRect(0,0,w,h);rotation+=connected ? 0.009 : 0.003;var cx=w/2,cy=h/2,r=Math.min(w,h)*.43;var points=dots.map(function(p){var x=p.x*Math.cos(rotation)-p.z*Math.sin(rotation),z=p.x*Math.sin(rotation)+p.z*Math.cos(rotation);var depth=(z+1)/2;return{x:cx+x*r,y:cy-p.y*r,z:z,depth:depth}}).sort(function(a,b){return a.depth-b.depth});var tone=connected?'66,220,155':'76,151,201';points.forEach(function(p){var alpha=.16+p.depth*.76;ctx.beginPath();ctx.arc(p.x,p.y,0.65+p.depth*1.05,0,Math.PI*2);ctx.fillStyle='rgba('+tone+','+alpha+')';ctx.fill()});for(var j=0;j<points.length;j+=9){var p1=points[j],p2=points[(j+13)%points.length];var dx=p1.x-p2.x,dy=p1.y-p2.y;if(dx*dx+dy*dy<1550){ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.strokeStyle='rgba('+tone+',.13)';ctx.lineWidth=.55;ctx.stroke()}}requestAnimationFrame(frame)}requestAnimationFrame(frame)}
+async function loadChats(){try{var data=await api('/api/chats',{method:'GET'});chatList=data.chats||[];return chatList}catch(error){toast(error.message);return []}}
+function renderChats(){ $('content').innerHTML='<div class="section-head" style="margin-top:0"><div><div class="section-title">WhatsApp inbox</div><div class="section-note">Inbound context, AI replies and operator handover.</div></div><span class="tag '+(overview&&overview.whatsapp.connected?'green':'red')+'">'+(overview&&overview.whatsapp.connected?'CONNECTED':'OFFLINE')+'</span></div><div class="chat-layout"><div class="panel chat-picker"><div class="field" style="margin:0 0 12px"><input id="chatSearch" placeholder="Search chats or numbers"></div><div class="chat-list" id="chatPickerList"></div></div><div class="panel chat-thread"><div class="thread-head"><div><div class="panel-title" id="threadTitle">Select a conversation</div><div class="small muted" id="threadMeta">Messages appear here when a chat is selected.</div></div><div class="tool-row"><button class="btn ghost" id="threadForget" disabled>FORGET MEMORY</button><button class="btn ghost" id="threadPause" disabled>PAUSE</button></div></div><div class="thread-messages" id="threadMessages"><div class="empty">Choose a conversation from the list.</div></div><div class="thread-compose"><textarea id="operatorMessage" placeholder="Write a manual reply…" disabled></textarea><button class="btn" id="sendOperator" disabled>SEND</button></div></div></div>';
+renderChatPicker();$('chatSearch').addEventListener('input',renderChatPicker);$('sendOperator').addEventListener('click',sendOperatorMessage);$('threadPause').addEventListener('click',toggleSelectedPause);$('threadForget').addEventListener('click',forgetSelectedMemory);}
+function renderChatPicker(){var node=$('chatPickerList');if(!node)return;var q=($('chatSearch').value||'').toLowerCase();var list=chatList.filter(function(c){return (c.name+' '+c.phone+' '+c.id).toLowerCase().includes(q)});node.innerHTML=list.length?list.map(function(c){return '<div class="chat-row" data-chat-select="'+esc(c.id)+'" style="'+(selectedChat===c.id?'border-color:rgba(40,167,255,.42);background:rgba(40,167,255,.07)':'')+'"><div class="chat-avatar">'+(c.isGroup?'G':esc((c.name||'?').slice(0,1).toUpperCase()))+'</div><div class="chat-row-main"><div class="chat-name">'+esc(c.name)+'</div><div class="chat-meta">'+esc(c.phone||c.id)+' · '+(c.isGroup?'GROUP':'DIRECT')+'</div></div><span class="tag '+(c.paused?'red':'')+'">'+(c.paused?'PAUSED':'OPEN')+'</span></div>'}).join(''):'<div class="empty">No chats found. Connect WhatsApp and receive a message first.</div>';node.querySelectorAll('[data-chat-select]').forEach(function(row){row.addEventListener('click',function(){selectedChat=row.getAttribute('data-chat-select');renderChatPicker();loadThread(selectedChat)})})}
+async function loadThread(id){if(!id)return;try{var data=await api('/api/chat/'+encodeURIComponent(id),{method:'GET'});var profile=data.profile||{};$('threadTitle').textContent=profile.name||id;$('threadMeta').textContent=(profile.phone||id)+' · '+(profile.paused?'Automated replies paused':'Automated replies active');$('threadPause').disabled=false;$('threadForget').disabled=false;$('threadPause').textContent=profile.paused?'RESUME BOT':'PAUSE BOT';$('operatorMessage').disabled=false;$('sendOperator').disabled=false;var messages=data.messages||[];$('threadMessages').innerHTML=messages.length?messages.map(function(m){return '<div class="bubble '+(m.role==='assistant'?'out':'in')+'">'+esc(m.content)+'<div class="bubble-time">'+esc(prettyDate(m.time))+'</div></div>'}).join(''):'<div class="empty">No stored messages yet.</div>';$('threadMessages').scrollTop=$('threadMessages').scrollHeight}catch(error){$('threadMessages').innerHTML='<div class="empty">'+esc(error.message)+'</div>'}}
+async function sendOperatorMessage(){var text=$('operatorMessage').value.trim();if(!selectedChat||!text)return;try{await api('/api/chats/send',{method:'POST',body:JSON.stringify({chatId:selectedChat,message:text})});$('operatorMessage').value='';await loadThread(selectedChat);toast('Manual reply sent.')}catch(error){toast(error.message)}}
+async function forgetSelectedMemory(){if(!selectedChat||!confirm('Clear this chat from MJK Assistant local memory? WhatsApp messages are not deleted.'))return;try{await api('/api/chat/'+encodeURIComponent(selectedChat)+'/memory',{method:'DELETE'});await loadThread(selectedChat);toast('Local memory cleared for this chat.')}catch(error){toast(error.message)}}
+async function toggleSelectedPause(){var chat=chatList.find(function(c){return c.id===selectedChat});if(!chat)return;var action=chat.paused?'resume':'pause';try{await api('/api/chats/control',{method:'POST',body:JSON.stringify({id:selectedChat,action:action})});await loadChats();renderChatPicker();await loadThread(selectedChat);toast(action==='pause'?'Automation paused for this chat.':'Automation resumed for this chat.')}catch(error){toast(error.message)}}
+async function renderChatsPage(){await loadChats();renderChats()}
+async function loadKnowledge(){try{var data=await api('/api/knowledge',{method:'GET'});renderKnowledge(data.knowledge||[])}catch(error){toast(error.message)}}
+function renderTeach(){ $('content').innerHTML='<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div><div class="panel-title">Teach a verified fact</div><div class="small muted" style="margin-top:4px">Answers are stored in the private knowledge base and retrieved when relevant.</div></div><span class="tag blue">OWNER ONLY</span></div><div class="field"><label>Question / topic</label><input id="teachQuestion" maxlength="500" placeholder="Example: What is MJK Assistant designed to do?"></div><div class="field"><label>Correct answer / fact</label><textarea id="teachAnswer" rows="6" maxlength="1800" placeholder="Write the accurate information the assistant should remember."></textarea></div><button class="btn full" id="saveLesson">SAVE TO BRAIN</button><div class="notice" style="margin-top:14px">Teaching adds a reference fact. Gemini still decides whether it applies to the conversation and rewrites it in the assistant\'s voice. It should not invent facts when no lesson matches.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">WhatsApp teaching command</div><span class="tag">OWNER NUMBER</span></div><div class="notice">Send this from the configured owner WhatsApp number:</div><div class="panel" style="padding:13px;margin-top:12px;background:#070c13"><div class="mono small" style="line-height:1.8;white-space:pre-wrap">TEACH: Q: What is the correct answer? A: This is the exact fact MJK wants the assistant to learn.</div><button class="btn ghost" id="copyTeach" style="margin-top:10px">COPY FORMAT</button></div><div class="divider"></div><div class="metric-line"><span>Stored teaching entries</span><strong id="knowledgeCount">—</strong></div><div class="metric-line"><span>Memory scope</span><strong>Private app state</strong></div><div class="metric-line"><span>Retrieval method</span><strong>Keyword relevance</strong></div><div class="notice warn" style="margin-top:14px">For dependable learning, teach verifiable facts and policies. Do not teach the assistant to reveal private credentials or attack people.</div></div></div><div class="section-head"><div class="section-title">Saved knowledge</div><div class="section-note">Edit by replacing the same question with a new answer.</div></div><div id="knowledgeList" class="teach-list"><div class="empty">Loading knowledge…</div></div>';
+$('saveLesson').addEventListener('click',saveLesson);$('copyTeach').addEventListener('click',function(){var text='TEACH: Q: What is the correct answer? A: This is the exact fact MJK wants the assistant to learn.';navigator.clipboard&&navigator.clipboard.writeText(text).then(function(){toast('Format copied.')}).catch(function(){toast(text)})});loadKnowledge()}
+function renderKnowledge(list){var node=$('knowledgeList');if(!node)return;$('knowledgeCount').textContent=String(list.length);node.innerHTML=list.length?list.map(function(item){return '<div class="teach-item"><div class="teach-q">'+esc(item.question)+'</div><div class="teach-a">'+esc(item.answer)+'</div><div class="teach-tools"><button class="btn ghost" data-delete-lesson="'+esc(item.id)+'">DELETE</button></div></div>'}).join(''):'<div class="empty">Nothing taught yet. Add the first verified fact above.</div>';node.querySelectorAll('[data-delete-lesson]').forEach(function(btn){btn.addEventListener('click',async function(){if(!confirm('Delete this teaching entry?'))return;try{await api('/api/teach/'+encodeURIComponent(btn.getAttribute('data-delete-lesson')),{method:'DELETE'});loadKnowledge();toast('Teaching entry deleted.')}catch(error){toast(error.message)}})})}
+async function saveLesson(){var q=$('teachQuestion').value.trim(),a=$('teachAnswer').value.trim();if(!q||!a){toast('Add both a question and an answer.');return}try{await api('/api/teach',{method:'POST',body:JSON.stringify({question:q,answer:a})});$('teachQuestion').value='';$('teachAnswer').value='';await loadKnowledge();toast('Knowledge saved.')}catch(error){toast(error.message)}}
+async function renderControls(){await loadChats();var allow=overview&&overview.settings?overview.settings.allowChats:[];var exclude=overview&&overview.settings?overview.settings.excludeChats:[];$('content').innerHTML='<div class="panel panel-pad"><div class="panel-head"><div><div class="panel-title">Choose where the assistant can reply</div><div class="small muted" style="margin-top:4px">Excluded chats always override the allow-list. Groups remain disabled unless you switch them on in Settings.</div></div><button class="btn ghost" id="clearAllow">CLEAR ALLOW-LIST</button></div><div class="notice">When the allow-list is empty, the assistant can reply to eligible direct chats that message first, except excluded or paused chats. Once you select one or more allowed chats, only those selected chats are eligible.</div><div class="field"><input id="controlSearch" placeholder="Filter contacts by name or number"></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Contact</th><th>Type</th><th>Allow</th><th>Exclude</th><th>Pause</th></tr></thead><tbody id="controlRows"></tbody></table></div><div class="small muted" style="margin-top:12px">Contacts appear after the WhatsApp account has a chat with them. This dashboard does not scrape phone contacts.</div></div>';
+function buildRows(){var query=($('controlSearch').value||'').toLowerCase();var list=chatList.filter(function(c){return (c.name+' '+c.phone+' '+c.id).toLowerCase().includes(query)});$('controlRows').innerHTML=list.map(function(c){return '<tr><td><b>'+esc(c.name)+'</b><div class="small muted mono">'+esc(c.phone||c.id)+'</div></td><td>'+ (c.isGroup?'GROUP':'DIRECT')+'</td><td><input type="checkbox" data-access="allow" data-id="'+esc(c.id)+'" '+(allow.indexOf(c.id)>=0?'checked':'')+'></td><td><input type="checkbox" data-access="exclude" data-id="'+esc(c.id)+'" '+(exclude.indexOf(c.id)>=0?'checked':'')+'></td><td><input type="checkbox" data-access="pause" data-id="'+esc(c.id)+'" '+(c.paused?'checked':'')+'></td></tr>'}).join('')||'<tr><td colspan="5">No chats available.</td></tr>';$('controlRows').querySelectorAll('input').forEach(function(input){input.addEventListener('change',async function(){var id=input.getAttribute('data-id'),type=input.getAttribute('data-access'),action;if(type==='allow')action=input.checked?'allow':'disallow';if(type==='exclude')action=input.checked?'exclude':'unexclude';if(type==='pause')action=input.checked?'pause':'resume';try{await api('/api/chats/control',{method:'POST',body:JSON.stringify({id:id,action:action})});await refreshOverview();await renderControls();toast('Chat controls updated.')}catch(error){toast(error.message)}})})}
+buildRows();$('controlSearch').addEventListener('input',buildRows);$('clearAllow').addEventListener('click',async function(){try{await api('/api/chats/clear-allowlist',{method:'POST',body:'{}'});await refreshOverview();renderControls();toast('Allow-list cleared.')}catch(error){toast(error.message)}})}
+function renderSettings(){var s=overview&&overview.settings||{};$('content').innerHTML='<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Bot behaviour</div><span class="tag blue">LIVE CONFIGURATION</span></div><div class="toggle-row"><div><div class="toggle-label">Global bot switch</div><div class="toggle-help">Pause or resume automated replies without logging out.</div></div><label class="switch"><input type="checkbox" id="settingBot" '+(s.botEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Reply in groups</div><div class="toggle-help">Off by default. Enable only in groups where members expect an automated assistant.</div></div><label class="switch"><input type="checkbox" id="settingGroups" '+(s.replyInGroups?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Daily owner report</div><div class="toggle-help">Send a daily summary to the configured owner number.</div></div><label class="switch"><input type="checkbox" id="settingDigest" '+(s.dailyDigestEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Browser notifications</div><div class="toggle-help">New-message notification and optional sound while dashboard is open.</div></div><label class="switch"><input type="checkbox" id="settingNotifications" '+(s.notificationsEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="field"><label>Owner WhatsApp number (international format)</label><input id="ownerNumber" value="'+esc(s.ownerNumber||'')+'" placeholder="2637XXXXXXXX" inputmode="numeric"><div class="small muted">Only this number can use BOT ON/OFF and WhatsApp TEACH commands. Include country code, without a plus sign if possible.</div></div><div class="form-grid"><div class="field"><label>Reply speed</label><select id="replySpeed"><option value="standard" '+(s.replySpeed==='standard'?'selected':'')+'>Standard · steady</option><option value="fast" '+(s.replySpeed==='fast'?'selected':'')+'>Fast · reduced delay</option><option value="ultra" '+(s.replySpeed==='ultra'?'selected':'')+'>Ultra · shortest delay</option></select></div><div class="field"><label>Daily report hour (Harare)</label><select id="digestHour">'+Array.from({length:24},function(_,i){return '<option value="'+i+'" '+(Number(s.dailyDigestHour)===i?'selected':'')+'>'+String(i).padStart(2,'0')+':00</option>'}).join('')+'</select></div></div><button class="btn full" id="saveSettings">SAVE SETTINGS</button><div class="divider"></div><div class="notice warn">Speed controls only set a small operational response delay. They are not anti-ban protection and do not authorize mass or unsolicited messaging.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Gemini AI connection</div><span class="tag '+(s.geminiConfigured?'green':'red')+'">'+(s.geminiConfigured?'CONFIGURED':'MISSING KEY')+'</span></div><div class="small muted" style="line-height:1.6">Current model: <b class="mono">'+esc('gemini-3.8-flash')+'</b>. The API key is used only on the server and is never returned to the browser.</div><div class="field"><label>Paste Gemini API key</label><input id="geminiKey" type="password" autocomplete="new-password" placeholder="Paste key here — never share it with anyone"></div><button class="btn full" id="saveGemini">SAVE GEMINI KEY</button><div class="notice" style="margin-top:13px">Local mode: saves to the project .env file. Hosted mode: add GEMINI_API_KEY in the deployment Secrets/Environment panel as well so redeploys do not lose it.</div><div class="divider"></div><div class="panel-head"><div class="panel-title">Notifications</div></div><button class="btn ghost full" id="enableAlerts">ENABLE SOUND + BROWSER ALERTS</button><div class="small muted" style="margin-top:8px">Browser sound needs a user gesture. The server-side WhatsApp bot keeps operating even when the dashboard is closed.</div><div class="divider"></div><div class="metric-line"><span>Memory window</span><strong>Last 20 messages / chat</strong></div><div class="metric-line"><span>Reply variation memory</span><strong>Last 10 replies / chat</strong></div><div class="metric-line"><span>Model</span><strong>Gemini 3.8 Flash</strong></div></div></div>';
+$('saveSettings').addEventListener('click',saveSettings);$('saveGemini').addEventListener('click',saveGemini);$('enableAlerts').addEventListener('click',async function(){allowSound=true;if('Notification'in window){try{var permission=await Notification.requestPermission();toast('Browser notifications: '+permission)}catch(_){toast('Sound enabled for this dashboard session.')}}else toast('Sound enabled for this dashboard session.')});}
+async function saveSettings(){var payload={botEnabled:$('settingBot').checked,replyInGroups:$('settingGroups').checked,dailyDigestEnabled:$('settingDigest').checked,notificationsEnabled:$('settingNotifications').checked,ownerNumber:$('ownerNumber').value,replySpeed:$('replySpeed').value,dailyDigestHour:Number($('digestHour').value)};try{await api('/api/settings',{method:'PATCH',body:JSON.stringify(payload)});await refreshOverview();toast('Settings saved.')}catch(error){toast(error.message)}}
+async function saveGemini(){var key=$('geminiKey').value.trim();if(!key){toast('Paste a Gemini API key first.');return}try{var result=await api('/api/settings/gemini-key',{method:'POST',body:JSON.stringify({apiKey:key})});$('geminiKey').value='';await refreshOverview();toast(result.note||'Gemini key saved.')}catch(error){toast(error.message)}}
+async function loadLogs(){try{var data=await api('/api/logs',{method:'GET'});renderLogs(data.logs||[])}catch(error){toast(error.message)}}
+function renderLogs(list){var node=$('logRows');if(!node)return;node.innerHTML=list.length?list.map(function(log){return '<tr><td class="mono">'+esc(prettyDate(log.time))+'</td><td><span class="log-level '+esc(log.level)+'">'+esc(log.level)+'</span></td><td>'+esc(log.message)+'</td></tr>'}).join(''):'<tr><td colspan="3">No logs recorded.</td></tr>'}
+function renderLogsPage(){$('content').innerHTML='<div class="panel panel-pad"><div class="panel-head"><div><div class="panel-title">System event stream</div><div class="small muted" style="margin-top:4px">Connection, AI, safety, admin and message events. Sensitive API keys are never logged.</div></div><button class="btn ghost" id="refreshLogs">REFRESH</button></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Time</th><th>Level</th><th>Event</th></tr></thead><tbody id="logRows"></tbody></table></div></div>';$('refreshLogs').addEventListener('click',loadLogs);loadLogs()}
+function renderStats(){var m=overview&&overview.metrics||{},d=overview&&overview.daily||{};$('content').innerHTML='<div class="grid stats-grid">'+statCard('Messages received',m.totalMessages||0,'Lifetime inbound')+statCard('Replies delivered',m.totalReplies||0,'Lifetime outbound')+statCard('Human handovers',m.totalHandovers||0,'Escalated to MJK')+statCard('AI errors',m.aiErrors||0,'Gemini / response errors')+'</div><div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Today · Africa/Harare</div><span class="tag blue">'+esc(d.date||'No activity yet')+'</span></div><div class="metric-line"><span>Incoming messages</span><strong>'+esc(d.incoming||0)+'</strong></div><div class="metric-line"><span>Replies</span><strong>'+esc(d.replies||0)+'</strong></div><div class="metric-line"><span>Active contacts today</span><strong>'+esc(Object.keys(d.byChat||{}).length)+'</strong></div><div class="divider"></div><div class="panel-title" style="margin-bottom:12px">Top contacts today</div>'+(Object.entries(d.byChat||{}).sort(function(a,b){return b[1]-a[1]}).slice(0,10).map(function(row){var profile=(overview.recentChats||[]).find(function(c){return c.id===row[0]})||{};return '<div class="metric-line"><span>'+esc(profile.name||row[0])+'</span><strong>'+esc(row[1])+'</strong></div>'}).join('')||'<div class="empty">No new conversations today.</div>')+'</div><div class="panel panel-pad"><div class="panel-title">Runtime health</div><div class="metric-line"><span>Node process uptime</span><strong>'+esc(duration(overview.uptimeSeconds))+'</strong></div><div class="metric-line"><span>WhatsApp status</span><strong>'+esc(overview.whatsapp.status)+'</strong></div><div class="metric-line"><span>AI model</span><strong>Gemini 3.8 Flash</strong></div><div class="metric-line"><span>Knowledge entries</span><strong>'+esc(overview.knowledgeCount)+'</strong></div><div class="metric-line"><span>Active contacts (30 days)</span><strong>'+esc(m.activeChats||0)+'</strong></div><div class="notice" style="margin-top:18px">The dashboard metrics are operational counters, not a business-performance guarantee. The AI can still make mistakes; verify important answers.</div></div></div>'}
+function renderPage(){if(!overview){$('content').innerHTML='<div class="empty">Loading system state…</div>';return}if(currentPage==='dashboard')renderDashboard();else if(currentPage==='chats')renderChatsPage();else if(currentPage==='teach')renderTeach();else if(currentPage==='controls')renderControls();else if(currentPage==='settings')renderSettings();else if(currentPage==='logs')renderLogsPage();else if(currentPage==='stats')renderStats()}
+setInterval(async function(){if(!$('app').classList.contains('hidden')){await refreshOverview();if(currentPage==='stats')renderStats();}},12000);
+window.addEventListener('resize',function(){if(currentPage==='dashboard'&&overview)drawGlobe(overview.whatsapp.connected)});
+initAmbient();
+checkAuth();
+})();
+</script>
+</body>
+</html>`;
