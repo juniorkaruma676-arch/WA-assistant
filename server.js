@@ -34,313 +34,15 @@ const QRCode = require('qrcode');
 const os = require('node:os');
 const { evaluateChatPolicy } = require('./src/policy/chat-policy');
 const { isEligibleInboundMessage, rememberMessageId } = require('./src/policy/message-guard');
-const { clearStaleChromiumProfileLocks } = require('./src/util/chromium-profile-locks');
 const { createSerialTaskQueue } = require('./src/util/serial-task-queue');
 const { buildChatList } = require('./src/whatsapp/chat-list');
 const { extractInboundMetadata } = require('./src/whatsapp/message-metadata');
-let puppeteer = null;
-try { puppeteer = require('puppeteer'); } catch (_) { /* Report a clear diagnostic when WhatsApp is requested. */ }
 
-/*
- * WhatsApp Web changed its logged-out route to /login and changed the QR
- * payload. The pinned whatsapp-web.js revision handles the new socket and
- * painted QR. This final compatibility patch makes its post-auth state hook
- * route-aware too, so it never requests WAWebSocketModel on /login.
- */
-function applyWhatsAppWebCompatibilityPatch() {
-  try {
-    const entry = require.resolve('whatsapp-web.js');
-    const packageRoot = path.dirname(entry);
-    const packageMeta = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8'));
-    const clientFile = path.join(packageRoot, 'src', 'Client.js');
-    const puppeteerHelperFile = path.join(packageRoot, 'src', 'util', 'Puppeteer.js');
-    let source = fs.readFileSync(clientFile, 'utf8');
-    let helper = fs.readFileSync(puppeteerHelperFile, 'utf8');
-    let patchedClient = false;
-    let patchedHelper = false;
-
-    const requiredMarkers = [
-      'BackendEventBus.socketState',
-      "document.querySelector('[data-ref]')",
-      'triggerRefreshQR',
-      "window.location.pathname.startsWith('/login')",
-      'Socket.hasSynced = Socket.isMainStreamReadyMd;',
-      "'open_socket_stream'",
-      'onAppStateHasSyncedEvent'
-    ];
-    const missing = requiredMarkers.filter(marker => !source.includes(marker));
-    if (missing.length) {
-      throw new Error('Pinned WhatsApp library is missing required compatibility code: ' + missing.join(', '));
-    }
-
-    const oldAppState = [
-      "            const { Msg, Chat } = window.require('WAWebCollections');",
-      "            const AppState = window.require('WAWebSocketModel').Socket;"
-    ].join('\n');
-    const newAppState = [
-      '            // MJK_ATTACH_ROUTE_AWARE_STATE',
-      "            const isLoginRoute = window.location.pathname.startsWith('/login');",
-      "            const collections = window.require('WAWebCollections');",
-      '            if (!collections || !collections.Msg || !collections.Chat) {',
-      "                throw new Error('[MJK] WAWebCollections was unavailable after the readiness gate.');",
-      '            }',
-      '            const { Msg, Chat } = collections;',
-      '            const AppState = isLoginRoute',
-      "                ? window.require('WAWebBackendEventBus').BackendEventBus",
-      "                : window.require('WAWebSocketModel').Socket;"
-    ].join('\n');
-
-    const oldStateListener = [
-      "            AppState.on('change:state', (_AppState, state) => {",
-      '                window.onAppStateChangedEvent(state);',
-      '            });'
-    ].join('\n');
-    const newStateListener = [
-      '            if (isLoginRoute) {',
-      "                AppState.on('set_socket_state', (state) => {",
-      '                    window.onAppStateChangedEvent(state);',
-      '                });',
-      '            } else {',
-      "                AppState.on('change:state', (_AppState, state) => {",
-      '                    window.onAppStateChangedEvent(state);',
-      '                });',
-      '            }'
-    ].join('\n');
-
-    const alreadyPatched = source.includes(newAppState) && source.includes(newStateListener);
-    if (!alreadyPatched) {
-      if (!source.includes(oldAppState) || !source.includes(oldStateListener)) {
-        throw new Error('WhatsApp source does not match the expected pinned revision; refusing an unsafe patch.');
-      }
-      source = source.replace(oldAppState, newAppState);
-      source = source.replace(oldStateListener, newStateListener);
-      patchedClient = true;
-    }
-
-    // The linked-device screenshots match upstream issue #201946: a transient
-    // iframe can close while Puppeteer exposes a page function, preventing READY.
-    // Retry only known transient page/frame lifecycle failures; surface everything else.
-    if (!helper.includes('MJK_EXPOSE_FUNCTION_TRANSIENT_RETRY')) {
-      const functionStart = 'async function exposeFunctionIfAbsent(page, name, fn) {';
-      const exportStart = helper.indexOf('module.exports');
-      const startAt = helper.indexOf(functionStart);
-      const endAt = exportStart > -1 ? helper.lastIndexOf('\n}', exportStart) : -1;
-      if (startAt < 0 || endAt < startAt) {
-        throw new Error('WhatsApp Puppeteer helper does not match the expected exposeFunctionIfAbsent implementation.');
-      }
-      const retryHelper = [
-        'async function exposeFunctionIfAbsent(page, name, fn) {',
-        '    // MJK_EXPOSE_FUNCTION_TRANSIENT_RETRY — fixes transient iframe/navigation races.',
-        '    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));',
-        '    const isTransientPageError = error => {',
-        '        const message = String(error && error.message ? error.message : error);',
-        '        return /target closed|execution context was destroyed|cannot find context|frame was detached|session closed|most likely because of a navigation|protocol error.*target/i.test(message);',
-        '    };',
-        '    for (let attempt = 0; attempt < 5; attempt++) {',
-        '        try {',
-        '            if (page.isClosed()) throw new Error("Target closed");',
-        '            const exists = await page.evaluate(functionName => !!window[functionName], name);',
-        '            if (exists) return;',
-        '            if (page.isClosed()) throw new Error("Target closed");',
-        '            await page.exposeFunction(name, fn);',
-        '            return;',
-        '        } catch (error) {',
-        '            if (!isTransientPageError(error) || attempt === 4) throw error;',
-        '            await wait(200 * (attempt + 1));',
-        '        }',
-        '    }',
-        '}'
-      ].join('\n');
-      helper = helper.slice(0, startAt) + retryHelper + helper.slice(endAt + 2);
-      patchedHelper = true;
-    }
-
-    // Make phone-code generation part of initialize()'s awaited path so any
-    // failure reaches the server's normal startup handler instead of floating away.
-    const pairCall = [
-      '                    this.requestPairingCode(',
-      '                        pairWithPhoneNumber.phoneNumber,',
-      '                        pairWithPhoneNumber.showNotification,',
-      '                        pairWithPhoneNumber.intervalMs,',
-      '                    );'
-    ].join('\n');
-    const awaitedPairCall = pairCall.replace('                    this.requestPairingCode(', '                    await this.requestPairingCode(');
-    if (!source.includes(awaitedPairCall) && source.includes(pairCall)) {
-      source = source.replace(pairCall, awaitedPairCall);
-      patchedClient = true;
-    }
-
-    // The latest WhatsApp Web logged-out /login route exposes transport state
-    // through BackendEventBus, not WAWebSocketModel. The library's pairing-code
-    // polling loop must use the same route-aware state source as initialization.
-    const oldPairingState = "const state = window.require('WAWebSocketModel').Socket.state;";
-    const newPairingState = "const state = window.require('WAWebBackendEventBus').BackendEventBus.socketState;";
-    const hasRouteAwarePairingState = /const state = window\.require\(['\"]WAWebBackendEventBus['\"]\)\s*\.BackendEventBus\.socketState;/.test(source);
-    if (!hasRouteAwarePairingState) {
-      if (!source.includes(oldPairingState)) {
-        throw new Error('WhatsApp pairing-code state check does not match the expected pinned revision.');
-      }
-      source = source.replace(oldPairingState, newPairingState);
-      patchedClient = true;
-    }
-
-    const verifiedClient = source.includes(newAppState) && source.includes(newStateListener) &&
-      source.includes("document.querySelector('[data-ref]')") && source.includes('triggerRefreshQR') &&
-      /const state = window\.require\(['\"]WAWebBackendEventBus['\"]\)\s*\.BackendEventBus\.socketState;/.test(source) &&
-      (source.includes(awaitedPairCall) || !source.includes(pairCall));
-    const verifiedHelper = helper.includes('MJK_EXPOSE_FUNCTION_TRANSIENT_RETRY') &&
-      helper.includes('page.exposeFunction(name, fn)');
-    // The pinned fork performs a second inject() from an async frame-navigation
-    // callback. If navigation interrupts the socket-state wait, that promise
-    // otherwise becomes an unhandled rejection. Record the failure explicitly;
-    // the server's authenticated->READY watchdog performs the controlled retry.
-    const frameMethodStart = source.indexOf('    _registerFramenavigatedHandler() {');
-    const frameMethodEnd = source.indexOf('\n    /**', frameMethodStart);
-    if (frameMethodStart < 0 || frameMethodEnd < 0) {
-      throw new Error('WhatsApp frame-navigation handler does not match the expected pinned revision.');
-    }
-    let frameMethod = source.slice(frameMethodStart, frameMethodEnd);
-    if (!frameMethod.includes('MJK_FRAME_INJECT_REJECTION_GUARD')) {
-      const oldInjectCall = '            await this.inject();';
-      const guardedInjectCall = [
-        '            await this.inject().catch(error => {',
-        '                // MJK_FRAME_INJECT_REJECTION_GUARD',
-        "                const detail = error && (error.stack || error.message) ? (error.stack || error.message) : String(error);",
-        "                console.error('[MJK] WhatsApp frame reinjection failed:', detail);",
-        "                this.emit('mjk_inject_error', error);",
-        '            });'
-      ].join('\n');
-      if (!frameMethod.includes(oldInjectCall)) {
-        throw new Error('WhatsApp frame-navigation inject call was not found; refusing an unsafe patch.');
-      }
-      frameMethod = frameMethod.replace(oldInjectCall, guardedInjectCall);
-      source = source.slice(0, frameMethodStart) + frameMethod + source.slice(frameMethodEnd);
-      patchedClient = true;
-    }
-
-    // A failure while attaching WA event listeners must not reject a browser
-    // callback with no awaiter. Leave READY un-emitted; the server watchdog
-    // then closes this browser safely and retries with the saved LocalAuth data.
-    const attachCall = '                        await this.attachEventListeners();';
-    const guardedAttachCall = [
-      '                        try {',
-        '                            await this.attachEventListeners();',
-        '                        } catch (error) {',
-        "                            console.error('[MJK] WhatsApp event-listener setup failed:', error && (error.stack || error.message) ? (error.stack || error.message) : String(error));",
-        "                            this.emit('mjk_ready_setup_error', error);",
-        '                            return;',
-        '                        }'
-    ].join('\n');
-    if (!source.includes(guardedAttachCall) && source.includes(attachCall)) {
-      source = source.replace(attachCall, guardedAttachCall);
-      patchedClient = true;
-    }
-    if (!source.includes(guardedAttachCall)) {
-      throw new Error('WhatsApp READY setup guard could not be verified.');
-    }
-
-    // WhatsApp can emit the synced event before its message/chat collections are
-    // registered in the page module registry. Wait immediately before the
-    // library destructures WAWebCollections inside attachEventListeners().
-    const attachReadyGateMarker = 'MJK_ATTACH_COLLECTIONS_READY_GATE';
-    const attachEvaluationAnchor = [
-      '        await this.pupPage.evaluate(() => {',
-      '            // MJK_ATTACH_ROUTE_AWARE_STATE'
-    ].join('\n');
-    if (!source.includes(attachReadyGateMarker)) {
-      const attachReadyGate = [
-        '        // MJK_ATTACH_COLLECTIONS_READY_GATE — wait for WA Web stores before listener registration.',
-        '        await this.pupPage.waitForFunction(() => {',
-        '            try {',
-        '                const req = window.require;',
-        '                if (typeof req !== "function") return false;',
-        '                const collections = req("WAWebCollections");',
-        '                const gating = req("WAWebSyncGatingUtils");',
-        '                const isLoginRoute = window.location.pathname.startsWith("/login");',
-        '                const appState = isLoginRoute',
-        '                    ? req("WAWebBackendEventBus")?.BackendEventBus',
-        '                    : req("WAWebSocketModel")?.Socket;',
-        '                const webJs = window.WWebJS;',
-        '                return Boolean(',
-        '                    collections?.Msg && typeof collections.Msg.on === "function" &&',
-        '                    collections?.Chat && typeof collections.Chat.on === "function" &&',
-        '                    gating && appState && typeof appState.on === "function" &&',
-        '                    webJs && typeof webJs.injectToFunction === "function" &&',
-        '                    typeof webJs.getMessageModel === "function" &&',
-        '                    typeof webJs.getChatModel === "function"',
-        '                );',
-        '            } catch (_) {',
-        '                return false;',
-        '            }',
-        '        }, { timeout: 45000, polling: 250 });',
-        '        await this.pupPage.evaluate(() => {',
-        '            // MJK_ATTACH_ROUTE_AWARE_STATE'
-      ].join('\n');
-      if (!source.includes(attachEvaluationAnchor)) {
-        throw new Error('WhatsApp final event-listener evaluation was not found; refusing an unsafe readiness patch.');
-      }
-      source = source.replace(attachEvaluationAnchor, attachReadyGate);
-      patchedClient = true;
-    }
-
-    // Battery events are optional on some multi-device/login-route builds.
-    const oldBatteryListener = [
-      '            window',
-      "                .require('WAWebConnModel')",
-      "                .Conn.on('change:battery', (state) => {",
-      '                    window.onBatteryStateChangedEvent(state);',
-      '                });'
-    ].join('\n');
-    const newBatteryListener = [
-      "            const connectionModel = window.require('WAWebConnModel');",
-      '            const connection = connectionModel && connectionModel.Conn;',
-      "            if (connection && typeof connection.on === 'function') {",
-      "                connection.on('change:battery', (state) => {",
-      '                    window.onBatteryStateChangedEvent(state);',
-      '                });',
-      '            }'
-    ].join('\n');
-    if (!source.includes(newBatteryListener) && source.includes(oldBatteryListener)) {
-      source = source.replace(oldBatteryListener, newBatteryListener);
-      patchedClient = true;
-    }
-
-    const verifiedAttachReadyGate = source.includes(attachReadyGateMarker) &&
-      source.includes('MJK_ATTACH_ROUTE_AWARE_STATE') && source.includes(newAppState) &&
-      source.includes(newStateListener) && source.includes('typeof webJs.injectToFunction === \"function\"');
-    if (!verifiedAttachReadyGate) {
-      throw new Error('WhatsApp message-collection readiness and /login listener patch verification failed.');
-    }
-
-    const verifiedFrameGuard = source.includes('MJK_FRAME_INJECT_REJECTION_GUARD');
-    if (!verifiedClient || !verifiedHelper || !verifiedFrameGuard || !verifiedAttachReadyGate) throw new Error('WhatsApp compatibility/retry patch verification failed.');
-
-    if (patchedClient) fs.writeFileSync(clientFile, source, { encoding: 'utf8', mode: 0o644 });
-    if (patchedHelper) fs.writeFileSync(puppeteerHelperFile, helper, { encoding: 'utf8', mode: 0o644 });
-
-    return {
-      ready: true,
-      version: String(packageMeta.version || 'unknown'),
-      error: '',
-      patched: patchedClient || patchedHelper,
-      retryPatch: true
-    };
-  } catch (error) {
-    console.error('[MJK] WhatsApp compatibility setup failed:', error.message);
-    return { ready: false, version: 'unknown', error: error.message, patched: false, retryPatch: false };
-  }
-}
-const WA_COMPATIBILITY = applyWhatsAppWebCompatibilityPatch();
-let Client = null;
-let LocalAuth = null;
-try {
-  ({ Client, LocalAuth } = require('whatsapp-web.js'));
-} catch (error) {
-  console.error('[MJK] whatsapp-web.js could not be loaded:', error.message);
-}
+const WA_COMPATIBILITY = { ready: true, version: 'Baileys 7.2.2', error: '', patched: false, retryPatch: false };
+const { Client, LocalAuth } = require('./src/whatsapp/baileys-adapter');
 
 const APP_NAME = 'MJK ASSISTANT';
-const APP_VERSION = '1.3.5';;;
+const APP_VERSION = '1.4.0';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '.mjk-data'));
@@ -475,23 +177,7 @@ function pruneStoredContactState(keepChatId = '') {
 }
 
 async function getBrowserRuntime() {
-  if (!puppeteer) return { available: false, path: '', reason: 'The puppeteer package is not installed. Add puppeteer to the Render build dependencies.' };
-  let executable = String(process.env.PUPPETEER_EXECUTABLE_PATH || '').trim();
-  try {
-    // Puppeteer versions may return a Promise from executablePath(). Always await it
-    // before passing the result to Node filesystem APIs such as existsSync().
-    if (!executable) executable = await puppeteer.executablePath();
-    executable = String(executable || '').trim();
-  } catch (error) {
-    return { available: false, path: '', reason: 'Puppeteer could not resolve its Chrome executable: ' + error.message };
-  }
-  if (!executable || !fs.existsSync(executable)) {
-    return { available: false, path: executable, reason: 'Chrome binary is missing at the configured Puppeteer path. Install Chrome during the Render build with: npx puppeteer browsers install chrome.' };
-  }
-  try { fs.accessSync(executable, fs.constants.X_OK); } catch (_) {
-    return { available: false, path: executable, reason: 'Chrome exists but is not executable. Check the Puppeteer cache permissions.' };
-  }
-  return { available: true, path: executable, reason: 'Chrome executable detected.' };
+  return { available: true, path: '', reason: 'Native WhatsApp WebSocket transport; Chromium is not used.' };
 }
 function clearWhatsAppStartupTimer() {
   if (waStartupTimer) clearTimeout(waStartupTimer);
@@ -575,17 +261,10 @@ function restartWhatsAppLinkSession(expectedClient, pairingPhone, reason) {
   return recovery;
 }
 async function requestWhatsAppQrRefresh(client) {
-  if (!client || client !== waClient || !client.pupPage || client.pupPage.isClosed()) {
-    throw new Error('The active WhatsApp page is not available. Start a new QR connection instead.');
-  }
-  const requested = await client.pupPage.evaluate(() => {
-    const bus = window.require('WAWebBackendEventBus').BackendEventBus;
-    if (typeof bus?.triggerRefreshQR === 'function') { bus.triggerRefreshQR(); return true; }
-    const command = window.require('WAWebCmd')?.Cmd;
-    if (typeof command?.refreshQR === 'function') { command.refreshQR(); return true; }
-    return false;
-  });
-  if (!requested) throw new Error('WhatsApp Web did not expose a QR refresh function on this page.');
+  if (!client || client !== waClient) throw new Error('The active WhatsApp connection is not available. Start a new QR connection instead.');
+  // Baileys receives QR updates from the WhatsApp socket. Recreate only the
+  // unlinked socket, preserving the auth directory and avoiding browser/CDP work.
+  await restartWhatsAppLinkSession(client, '', 'A fresh WhatsApp QR was requested.');
   return true;
 }
 function scheduleQrAutoRefresh(client) {
@@ -631,7 +310,7 @@ function scheduleReadyWatchdog(client) {
     waClient = null;
     setWhatsAppStatus('error', message);
     addLog('error', 'WhatsApp READY watchdog expired after authentication.', message);
-    await safelyDestroyWhatsAppClient(client, 'Authenticated browser cleanup');
+    await safelyDestroyWhatsAppClient(client, 'Authenticated socket cleanup');
     if (!intentionalDisconnect) planReconnect('Authenticated session did not become ready; retrying with the saved login.');
   }, WHATSAPP_READY_TIMEOUT_MS);
   if (waReadyTimer.unref) waReadyTimer.unref();
@@ -887,9 +566,11 @@ app.post('/api/auth/logout', requireDashboard, (req, res) => {
 
 app.get('/api/events', requireDashboard, (req, res) => {
   res.status(200);
-  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
   res.write('event: ready\ndata: {"ok":true}\n\n');
   liveDashboardClients.add(res);
   const heartbeat = setInterval(() => { try { res.write(': heartbeat\n\n'); } catch (_) { clearInterval(heartbeat); } }, 10000);
@@ -1076,7 +757,7 @@ function queueWhatsAppClientCleanup(client, operation, label) {
   waCleanupPromise = cleanup;
   return cleanup;
 }
-function safelyDestroyWhatsAppClient(client, label = 'WhatsApp browser cleanup') {
+function safelyDestroyWhatsAppClient(client, label = 'WhatsApp socket cleanup') {
   return queueWhatsAppClientCleanup(client, () => client.destroy(), label);
 }
 function safelyLogoutWhatsAppClient(client) {
@@ -1143,7 +824,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         // Detach it before destroying so late events from the old browser cannot
         // schedule a reconnect while the replacement client is starting.
         waClient = null;
-        await safelyDestroyWhatsAppClient(previousClient, 'Previous WhatsApp browser cleanup');
+        await safelyDestroyWhatsAppClient(previousClient, 'Previous WhatsApp socket cleanup');
       }
 
       if (!Client || !LocalAuth) throw new Error('whatsapp-web.js is not installed correctly. Check the Render Build Command and deploy again.');
@@ -1152,45 +833,19 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       const browser = await getBrowserRuntime();
       if (!browser.available) throw new Error(browser.reason);
 
-      const profileDir = path.join(AUTH_DIR, 'session-mjk-assistant');
-      const lockRecovery = clearStaleChromiumProfileLocks(profileDir, { hostname: os.hostname() });
-      if (lockRecovery.status === 'stale-lock-cleared') {
-        addLog('warning', 'Recovered stale Chromium singleton lock from the WhatsApp profile.', 'Removed only ' + lockRecovery.removed.join(', ') + '; previous host: ' + lockRecovery.ownerHost + '; PID: ' + lockRecovery.ownerPid + '. WhatsApp session data was preserved.');
-      } else if (lockRecovery.status === 'active-lock') {
-        throw new Error('The WhatsApp Chrome profile is owned by a live process (' + lockRecovery.ownerHost + ':' + lockRecovery.ownerPid + '). No profile files were changed.');
-      } else if (lockRecovery.status !== 'no-lock') {
-        addLog('warning', 'Chromium profile lock could not be safely classified; no profile files were changed.', lockRecovery.detail || lockRecovery.status);
-      }
-
       qrDataUrl = '';
       waAccount = '';
       setWhatsAppStatus('starting');
-      const savedSessionFound = fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'));
-      addLog('info', 'WhatsApp connection initialisation started.', 'Trigger: ' + reason + '. Chrome executable was found.');
-      addLog('info', savedSessionFound ? 'Saved WhatsApp login found; attempting silent session restore.' : 'No saved WhatsApp login found; a fresh QR is expected after WhatsApp Web initialises.', savedSessionFound ? 'A QR will not be requested unless WhatsApp rejects the saved login.' : 'The QR event is expected once the logged-out page is ready.');
-      addLog('info', 'Launching WhatsApp Web in headless mode.');
+      const savedSessionFound = fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant-baileys'));
+      addLog('info', 'WhatsApp connection initialisation started.', 'Trigger: ' + reason + '. Native WebSocket transport; no Chromium process is launched.');
+      addLog('info', savedSessionFound ? 'Saved WhatsApp WebSocket credentials found; attempting silent session restore.' : 'No saved WhatsApp WebSocket credentials found; a fresh QR is expected.');
+      addLog('info', 'Opening the WhatsApp multi-device WebSocket.');
 
       client = new Client({
         authStrategy: new LocalAuth({ clientId: 'mjk-assistant', dataPath: AUTH_DIR }),
         authTimeoutMs: 90000,
         // Phone pairing is opt-in. An empty option can stall ordinary QR initialisation.
         ...(pairingPhoneNumber ? { pairWithPhoneNumber: { phoneNumber: pairingPhoneNumber, showNotification: true, intervalMs: 60000 } } : {}),
-        puppeteer: {
-          executablePath: browser.path,
-          headless: true,
-          args: [
-            '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
-            '--disable-gpu', '--no-zygote', '--disable-extensions',
-            '--disable-background-networking', '--disable-background-timer-throttling',
-            '--disable-renderer-backgrounding', '--renderer-process-limit=1'
-          ],
-          timeout: 60000,
-          protocolTimeout: WHATSAPP_PROTOCOL_TIMEOUT_MS
-        },
-        // There is one controlled browser on this service. Disabling takeover
-        // also avoids a legacy WAWebSocketModel call on WhatsApp's /login route.
-        takeoverOnConflict: false,
-        takeoverTimeoutMs: 0
       });
       waClient = client;
 
@@ -1309,13 +964,13 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
           clearReconnectTimer();
           setWhatsAppStatus('disconnected', 'WhatsApp reported LOGOUT. Manual relinking is required.');
           addLog('warning', 'Automatic reconnect paused after LOGOUT.', 'Generate one fresh QR code manually; do not reuse the logged-out browser session.');
-          safelyDestroyWhatsAppClient(client, 'Logged-out browser cleanup');
+          safelyDestroyWhatsAppClient(client, 'Logged-out socket cleanup');
           return;
         }
         setWhatsAppStatus('disconnected', why);
         // Fully close the old Chrome process before scheduling a replacement.
         (async () => {
-          await safelyDestroyWhatsAppClient(client, 'Disconnected browser cleanup');
+          await safelyDestroyWhatsAppClient(client, 'Disconnected socket cleanup');
           if (!intentionalDisconnect) planReconnect('Disconnected: ' + why);
         })();
       });
@@ -1345,7 +1000,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         // Do not start another Chrome until the timed-out browser has actually
         // been destroyed; otherwise LocalAuth can fail with SingletonLock.
         (async () => {
-          await safelyDestroyWhatsAppClient(client, 'Timed-out browser cleanup');
+          await safelyDestroyWhatsAppClient(client, 'Timed-out socket cleanup');
           if (!intentionalDisconnect) planReconnect(message);
         })();
       }, WHATSAPP_START_TIMEOUT_MS);
@@ -1407,7 +1062,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       waPairingCodeIssuedAt = 0;
       clearQrState();
       if (waClient === client) waClient = null;
-      if (client) await safelyDestroyWhatsAppClient(client, 'Failed-start browser cleanup');
+      if (client) await safelyDestroyWhatsAppClient(client, 'Failed-start socket cleanup');
       qrDataUrl = '';
       setWhatsAppStatus('error', error.message || 'WhatsApp startup failed.');
       addLog('error', 'WhatsApp browser startup failed.', error.stack || error.message || String(error));
@@ -1452,7 +1107,7 @@ async function stopWhatsApp(logout = true) {
   waClient = null;
   if (current) {
     if (logout) await safelyLogoutWhatsAppClient(current);
-    else await safelyDestroyWhatsAppClient(current, 'Stopped browser cleanup');
+    else await safelyDestroyWhatsAppClient(current, 'Stopped socket cleanup');
   }
   clearPairingCodeRefreshTimer();
   waPairingCodeIssuedAt = 0;
@@ -1488,7 +1143,7 @@ async function startFreshWhatsAppQr() {
   // An explicit dashboard CONNECT is a relink request when the old client is
   // stuck restoring or has a saved LocalAuth profile but is not READY.
   const pendingInit = waInitPromise;
-  const savedSessionDir = path.join(AUTH_DIR, 'session-mjk-assistant');
+  const savedSessionDir = path.join(AUTH_DIR, 'session-mjk-assistant-baileys');
   const hadSavedSession = fs.existsSync(savedSessionDir);
 
   if (waClient || pendingInit) {
@@ -1503,7 +1158,7 @@ async function startFreshWhatsAppQr() {
       pendingInit.catch(() => {}),
       new Promise((_, reject) => {
         timeoutId = setTimeout(() => reject(new Error(
-          'The previous WhatsApp browser did not stop within 12 seconds. The saved session was preserved; check Render logs before retrying.'
+          'The previous WhatsApp socket did not stop within 12 seconds. The saved session was preserved; check System Logs before retrying.'
         )), 12000);
       })
     ]).finally(() => clearTimeout(timeoutId));
@@ -1706,8 +1361,8 @@ function unsafeThreat(text) {
     || /\b(kill yourself|go kill yourself|i will find you and hurt you)\b/i.test(s);
 }
 
-function buildPersonalityPrompt({ chatId, profile, message, knowledge, retry }) {
-  const history = (state.conversations[chatId] || []).slice(-MAX_MEMORY_MESSAGES).map(item => ({
+function buildPersonalityPrompt({ chatId, profile, message, knowledge, retry, historySnapshot }) {
+  const history = (Array.isArray(historySnapshot) ? historySnapshot : (state.conversations[chatId] || []).slice(-MAX_MEMORY_MESSAGES)).map(item => ({
     speaker: item.role === 'assistant' ? 'MJK ASSISTANT' : 'CONTACT',
     text: item.content
   }));
@@ -1801,7 +1456,7 @@ async function generateGeminiContentWithFallback(ai, prompt) {
     } catch (error) {
       lastError = error;
       const status = geminiStatusCode(error);
-      if (status === 429 || status === 503) {
+      if (status === 429 || status === 503 || status === 504 || error?.code === 'DEADLINE_EXCEEDED' || /timeout|deadline|temporar|ECONNRESET|ETIMEDOUT/i.test(String(error && error.message || ''))) {
         if (index + 1 < models.length) {
           addLog('warning', 'Gemini model is temporarily unavailable; switching to fallback.', 'Model: ' + model + '; fallback: ' + models[index + 1] + '; HTTP: ' + status);
           continue;
@@ -1847,11 +1502,11 @@ async function callGemini(prompt, useSearch = false) {
   const generated=await generateGeminiContentWithFallback(ai,prompt);
   return trimText(stripEmoji(extractGeminiText(generated.result)), 5800);
 }
-async function generateReply(chatId, profile, message) {
+async function generateReply(chatId, profile, message, historySnapshot) {
   const knowledge = findRelevantKnowledge(message);
   let result = '';
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const prompt = buildPersonalityPrompt({ chatId, profile, message, knowledge, retry: attempt > 0 });
+    const prompt = buildPersonalityPrompt({ chatId, profile, message, knowledge, retry: attempt > 0, historySnapshot });
     result = await callGemini(prompt, detectResearchNeed(message));
     result = stripEmoji(result).slice(0, 5500).trim();
     if (result && !isDuplicateReply(result, profile)) break;
@@ -2095,21 +1750,19 @@ async function handleSpecialCommand(message, chatId, profile, senderNumber, isOw
   return false;
 }
 
-async function processIncomingMessage(message) {
+function ingestIncomingMessage(message) {
   const body = trimText(message && message.body, 2500);
-  if (!isEligibleInboundMessage(message, body)) return; // block self, status, broadcast, newsletter and channel messages
+  if (!isEligibleInboundMessage(message, body)) return null;
   const messageId = message.id && (message.id._serialized || message.id.id) ? (message.id._serialized || message.id.id) : '';
-  if (messageId && rememberMessageId(messageId, processedMessageIds, 2500)) return;
+  if (messageId && rememberMessageId(messageId, processedMessageIds, 2500)) return null;
 
-  // Keep the inbound hot path local. getChat()/getContact() execute inside the
-  // WhatsApp Web page via Puppeteer; calling them for every message competes
-  // with message delivery and sendMessage() on the same Chrome connection.
   const rawChatId = String(message && message.from || '');
-  if (!rawChatId || rawChatId === 'status@broadcast') return;
+  if (!rawChatId || rawChatId === 'status@broadcast') return null;
   const knownProfile = state.chatProfiles[rawChatId] || {};
   const metadata = extractInboundMetadata(message, knownProfile);
   const chatId = metadata.chatId;
-  if (!chatId || chatId === 'status@broadcast') return;
+  if (!chatId || chatId === 'status@broadcast') return null;
+
   const isGroup = metadata.isGroup;
   const senderNumber = metadata.senderNumber;
   const name = cleanPhoneLabel(metadata.name || (isGroup ? 'WhatsApp group' : senderNumber || 'Unknown contact'));
@@ -2125,17 +1778,35 @@ async function processIncomingMessage(message) {
   state.metrics.totalMessages += 1;
   updateDailyIncoming(chatId);
   saveStateSoon();
+
   const logText = body.length > 140 ? body.slice(0, 137) + '...' : body;
   addLog('message', (isGroup ? '[GROUP] ' : '') + name + ': ' + logText);
+  // This broadcast is deliberately outside the AI queue: the website receives
+  // the inbound message before Gemini generation or WhatsApp sending begins.
   broadcast('incoming', { chatId, name, text: body, time: profile.lastInboundAt, mood: profile.mood });
 
-  const owner = isOwnerNumber(senderNumber) || chatId === ownerChatId();
+  return {
+    message,
+    body,
+    chatId,
+    isGroup,
+    senderNumber,
+    profile,
+    aiProfile: structuredClone(profile),
+    historySnapshot: (state.conversations[chatId] || []).slice(-MAX_MEMORY_MESSAGES).map(item => ({ ...item })),
+    owner: isOwnerNumber(senderNumber) || chatId === ownerChatId()
+  };
+}
+
+async function processIncomingTask(task) {
+  const { message, body, chatId, isGroup, senderNumber, profile, aiProfile, historySnapshot, owner } = task;
   if (await handleSpecialCommand(message, chatId, profile, senderNumber, owner)) return;
   if (!allowedToReply(chatId, isGroup)) return;
   if (!owner && spamIsCoolingDown(chatId)) return;
+
   let response;
   try {
-    response = await generateReply(chatId, profile, body);
+    response = await generateReply(chatId, aiProfile, body, historySnapshot);
   } catch (error) {
     if (error && error.code === 'DUPLICATE_REPLY_BLOCKED') {
       addLog('safety', 'Repeated AI reply blocked for ' + (profile.name || chatId) + '. No message was sent.');
@@ -2144,7 +1815,6 @@ async function processIncomingMessage(message) {
     state.metrics.aiErrors = Number(state.metrics.aiErrors || 0) + 1;
     saveStateSoon();
     addLog('error', 'Gemini response generation failed for ' + (profile.name || chatId) + '.', trimText(error && error.message || error, 400));
-    // A single short service notice is sent only when generation failed.
     const fallback = process.env.GEMINI_API_KEY
       ? 'I could not reach my AI service just now. Please try again shortly.'
       : 'The AI service is not configured yet. Please contact the administrator.';
@@ -2162,10 +1832,17 @@ async function processIncomingMessage(message) {
     recordDeliveryFailure(chatId, 'AI reply', error);
   }
 }
+
 function queueIncomingMessage(message) {
-  const key = String(message && message.from || 'unknown');
+  // Intake, persistence and dashboard broadcast happen synchronously. Only
+  // reply generation is serialized per chat to preserve conversational order.
+  const task = ingestIncomingMessage(message);
+  if (!task) return;
+  const key = task.chatId;
   const previous = chatQueues.get(key) || Promise.resolve();
-  const current = previous.then(() => processIncomingMessage(message)).catch(error => addLog('error', 'Incoming message handler failed: ' + error.message));
+  const current = previous.then(() => processIncomingTask(task)).catch(error => {
+    addLog('error', 'Incoming message reply task failed: ' + trimText(error && error.message || error, 350));
+  });
   chatQueues.set(key, current);
   current.finally(() => { if (chatQueues.get(key) === current) chatQueues.delete(key); });
 }
@@ -2353,7 +2030,7 @@ async function shutdown(signal) {
   clearWhatsAppStartupTimer();
   clearWhatsAppReadyTimer();
   clearQrRefreshTimer();
-  if (waClient) await safelyDestroyWhatsAppClient(waClient, 'Shutdown browser cleanup');
+  if (waClient) await safelyDestroyWhatsAppClient(waClient, 'Shutdown socket cleanup');
   saveStateNow();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 8000).unref();
