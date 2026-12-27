@@ -1396,7 +1396,27 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       qrDataUrl = '';
       setWhatsAppStatus('error', error.message || 'WhatsApp startup failed.');
       addLog('error', 'WhatsApp browser startup failed.', error.stack || error.message || String(error));
-      if (!intentionalDisconnect && !/auth_failure/i.test(error.message || '')) planReconnect(error.message);
+      const savedProfilePath = path.join(AUTH_DIR, 'session-mjk-assistant');
+      const shouldFallBackToFreshQr =
+        reason === 'saved-session-restore' &&
+        fs.existsSync(savedProfilePath) &&
+        !intentionalDisconnect &&
+        !/auth_failure/i.test(error.message || '');
+      if (shouldFallBackToFreshQr) {
+        addLog(
+          'warning',
+          'Saved WhatsApp restore did not initialise; switching to a fresh unlinked QR profile.',
+          'The old login profile will be backed up, not deleted. MJK will now request a new QR.'
+        );
+        setTimeout(() => {
+          startFreshWhatsAppQr().catch(freshError => {
+            addLog('error', 'Fresh QR fallback after restore failure also failed.', freshError.stack || freshError.message || String(freshError));
+            planReconnect(freshError.message || 'Fresh QR fallback failed.');
+          });
+        }, 1200).unref();
+      } else if (!intentionalDisconnect && !/auth_failure/i.test(error.message || '')) {
+        planReconnect(error.message);
+      }
       throw error;
     } finally {
       waInitPromise = null;
