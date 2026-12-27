@@ -241,3 +241,17 @@ test('bare sender IDs are never treated as phone numbers without explicit phone 
   assert.equal(result.senderNumber, '');
   assert.equal(result.name, 'Unknown contact');
 });
+
+
+test('incoming event refreshes the open thread and Home/Statistics overview', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const start = server.indexOf("eventSource.addEventListener('incoming'");
+  const end = server.indexOf("eventSource.addEventListener('reply'", start);
+  assert.ok(start >= 0 && end > start, 'Incoming SSE listener must exist.');
+  const handler = server.slice(start, end);
+  assert.match(handler, /currentPage==='chats'/);
+  assert.match(handler, /selectedChat===data\.chatId/);
+  assert.match(handler, /loadThread\(selectedChat\)/);
+  assert.match(handler, /currentPage==='dashboard'\|\|currentPage==='stats'/);
+  assert.match(handler, /refreshOverview\(true\)/);
+});
