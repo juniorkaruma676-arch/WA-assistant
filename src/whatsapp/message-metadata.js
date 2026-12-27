@@ -60,7 +60,7 @@ function extractInboundMetadata(message, knownProfile = {}) {
     sender.name,
     sender.shortName,
     knownProfile.name,
-    senderNumber || (/@(?:c\\.us)$/.test(senderId) ? senderId.split('@')[0] : ''),
+    senderNumber || (senderId.toLowerCase().endsWith('@c.us') ? senderId.slice(0, -5) : ''),
     'Unknown contact'
   ].find(value => typeof value === 'string' && value.trim());
 
