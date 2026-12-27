@@ -34,6 +34,7 @@ const QRCode = require('qrcode');
 const os = require('node:os');
 const { evaluateChatPolicy } = require('./src/policy/chat-policy');
 const { isEligibleInboundMessage, rememberMessageId } = require('./src/policy/message-guard');
+const { clearStaleChromiumProfileLocks } = require('./src/util/chromium-profile-locks');
 let puppeteer = null;
 try { puppeteer = require('puppeteer'); } catch (_) { /* Report a clear diagnostic when WhatsApp is requested. */ }
 
@@ -356,6 +357,9 @@ const WHATSAPP_START_TIMEOUT_MS = 120000;
 const WHATSAPP_INIT_TIMEOUT_MS = 90000;
 const WHATSAPP_READY_TIMEOUT_MS = 120000;
 const QR_REFRESH_WINDOW_MS = 60000;
+const QR_REFRESH_AT_MS = 40000;
+const QR_REFRESH_GUARD_MS = 15000;
+const PAIRING_CODE_REFRESH_GUARD_MS = 80000;
 const MAX_AUTO_RECONNECT_ATTEMPTS = 5;
 const SERVER_STARTED_AT = Date.now();
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
@@ -500,11 +504,15 @@ function scheduleQrRefreshGuard(client) {
   clearQrRefreshGuardTimer();
   waQrRefreshGuardTimer = setTimeout(() => {
     waQrRefreshGuardTimer = null;
-    if (client !== waClient || !waQrRefreshPending || waStatus !== 'qr') return;
+    if (client !== waClient || !waQrRefreshPending || waStatus !== 'qr' || intentionalDisconnect) return;
     waQrRefreshPending = false;
-    addLog('warning', 'WhatsApp did not emit a replacement QR within 15 seconds of the refresh request.', 'The current browser was kept alive. Use Refresh QR Code again or reconnect if the page is unresponsive.');
+    addLog('error', 'WhatsApp did not emit a replacement QR before the refresh watchdog expired.', 'Starting controlled browser recovery. The saved WhatsApp profile will be retained.');
     broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
-  }, 15000);
+    restartWhatsAppLinkSession(client, '', 'QR refresh did not produce a replacement code.').catch(error => {
+      addLog('error', 'Automatic QR recovery failed.', error.stack || error.message || String(error));
+      planReconnect(error.message || 'QR refresh recovery failed.');
+    });
+  }, QR_REFRESH_GUARD_MS);
   if (waQrRefreshGuardTimer.unref) waQrRefreshGuardTimer.unref();
 }
 function clearQrState() {
@@ -514,6 +522,48 @@ function clearQrState() {
   waQrIssuedAt = 0;
   waQrExpiresAt = 0;
   waQrRefreshPending = false;
+}
+function clearPairingCodeRefreshTimer() {
+  if (waPairingCodeRefreshTimer) clearTimeout(waPairingCodeRefreshTimer);
+  waPairingCodeRefreshTimer = null;
+}
+function restartWhatsAppLinkSession(expectedClient, pairingPhone, reason) {
+  if (waLinkRecoveryPromise) return waLinkRecoveryPromise;
+  const recovery = (async () => {
+    if (expectedClient && expectedClient !== waClient) return { ok: true, superseded: true };
+    if (intentionalDisconnect) return { ok: false, intentionalDisconnect: true };
+    const pendingInit = waInitPromise;
+    if (waClient || pendingInit) await stopWhatsApp(false);
+    if (pendingInit) {
+      let timeoutId;
+      await Promise.race([
+        pendingInit.catch(() => {}),
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('The previous WhatsApp browser did not release initialization. The saved login profile was preserved.')), 15000);
+        })
+      ]).finally(() => clearTimeout(timeoutId));
+    }
+    if (waInitPromise) throw new Error('Previous WhatsApp initialization is still running; refusing to start a second browser.');
+    if (waClient) await stopWhatsApp(false);
+    await waCleanupPromise.catch(() => {});
+    waClient = null;
+    waPairingPhone = pairingPhone || '';
+    waPairingCode = '';
+    waPairingCodeIssuedAt = 0;
+    clearPairingCodeRefreshTimer();
+    intentionalDisconnect = false;
+    clearReconnectTimer();
+    clearWhatsAppStartupTimer();
+    clearWhatsAppReadyTimer();
+    clearQrState();
+    addLog('warning', 'Restarting the WhatsApp linking flow while preserving the saved login profile.', reason || 'A linking credential did not refresh.');
+    return startWhatsApp(pairingPhone ? 'automatic-pairing-recovery' : 'automatic-qr-recovery', pairingPhone || '');
+  })();
+  waLinkRecoveryPromise = recovery;
+  recovery.finally(() => {
+    if (waLinkRecoveryPromise === recovery) waLinkRecoveryPromise = null;
+  }).catch(() => {});
+  return recovery;
 }
 async function requestWhatsAppQrRefresh(client) {
   if (!client || client !== waClient || !client.pupPage || client.pupPage.isClosed()) {
@@ -541,11 +591,28 @@ function scheduleQrAutoRefresh(client) {
     catch (error) {
       clearQrRefreshGuardTimer();
       waQrRefreshPending = false;
-      addLog('warning', 'Automatic QR refresh request failed.', error.message);
+      addLog('error', 'Automatic QR refresh request failed; restarting the WhatsApp linking browser.', error.stack || error.message || String(error));
       broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
+      restartWhatsAppLinkSession(client, '', 'WhatsApp rejected or could not run its automatic QR refresh request.').catch(recoveryError => {
+        addLog('error', 'Automatic QR refresh recovery failed.', recoveryError.stack || recoveryError.message || String(recoveryError));
+        planReconnect(recoveryError.message || 'Automatic QR refresh recovery failed.');
+      });
     }
-  }, QR_REFRESH_WINDOW_MS);
+  }, QR_REFRESH_AT_MS);
   if (waQrRefreshTimer.unref) waQrRefreshTimer.unref();
+}
+function schedulePairingCodeRefreshGuard(client, issuedAt) {
+  clearPairingCodeRefreshTimer();
+  waPairingCodeRefreshTimer = setTimeout(() => {
+    waPairingCodeRefreshTimer = null;
+    if (client !== waClient || waStatus !== 'pairing_code' || intentionalDisconnect || waPairingCodeIssuedAt !== issuedAt) return;
+    addLog('error', 'WhatsApp did not issue a replacement phone-linking code before its refresh watchdog expired.', 'Restarting phone pairing with the same phone number; the saved WhatsApp profile is retained.');
+    restartWhatsAppLinkSession(client, waPairingPhone, 'Phone-linking code did not refresh.').catch(error => {
+      addLog('error', 'Automatic phone-code recovery failed.', error.stack || error.message || String(error));
+      planReconnect(error.message || 'Phone pairing-code recovery failed.');
+    });
+  }, PAIRING_CODE_REFRESH_GUARD_MS);
+  if (waPairingCodeRefreshTimer.unref) waPairingCodeRefreshTimer.unref();
 }
 function scheduleReadyWatchdog(client) {
   clearWhatsAppReadyTimer();
@@ -575,14 +642,36 @@ function saveStateSoon() {
   }, 300);
   if (writeTimer.unref) writeTimer.unref();
 }
-function saveStateNow() {
+function persistStateNowOrThrow() {
   if (writeTimer) clearTimeout(writeTimer);
   writeTimer = null;
+  const temp = STATE_FILE + '.' + process.pid + '.' + crypto.randomUUID() + '.tmp';
+  let fd = null;
   try {
-    const temp = STATE_FILE + '.tmp';
-    fs.writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    fd = fs.openSync(temp, 'wx', 0o600);
+    fs.writeFileSync(fd, JSON.stringify(state, null, 2), 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
     fs.renameSync(temp, STATE_FILE);
-  } catch (error) { console.error('[MJK] Final state save failed:', error.message); }
+    let dirFd = null;
+    try {
+      dirFd = fs.openSync(DATA_DIR, 'r');
+      fs.fsyncSync(dirFd);
+    } catch (error) {
+      if (!error || !['EINVAL', 'ENOTSUP', 'EISDIR', 'EPERM'].includes(error.code)) throw error;
+    } finally {
+      if (dirFd !== null) fs.closeSync(dirFd);
+    }
+  } catch (error) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
+    try { fs.rmSync(temp, { force: true }); } catch (_) {}
+    throw error;
+  }
+}
+function saveStateNow() {
+  try { persistStateNowOrThrow(); }
+  catch (error) { console.error('[MJK] Final state save failed:', error.message); }
 }
 
 function constantTimeEqual(a, b) {
@@ -818,9 +907,11 @@ function getWhatsAppSnapshot() {
     qrIssuedAt: waQrIssuedAt,
     qrExpiresAt: waQrExpiresAt,
     qrExpired: Boolean(qrDataUrl && waQrExpiresAt && waQrExpiresAt <= Date.now()),
+    pairingCodeIssuedAt: waPairingCodeIssuedAt,
+    pairingCodeExpiresAt: waPairingCodeIssuedAt ? waPairingCodeIssuedAt + PAIRING_CODE_REFRESH_GUARD_MS : 0,
     qrRefreshPending: waQrRefreshPending,
     readyPending: ['authenticated', 'recovering'].includes(waStatus),
-    pairingCode: waPairingCode,
+    pairingCode: waPairingCode && (!waPairingCodeIssuedAt || waPairingCodeIssuedAt + PAIRING_CODE_REFRESH_GUARD_MS > Date.now()) ? waPairingCode : '',
     pairingPhone: waPairingPhone,
     account: waAccount,
     lastError: waLastError,
@@ -889,14 +980,16 @@ function validateSettings(input) {
   return updated;
 }
 app.patch('/api/settings', requireDashboard, (req, res) => {
+  const previous = structuredClone(state.settings);
   try {
     const changes = validateSettings(req.body || {});
     Object.assign(state.settings, changes);
-    saveStateSoon();
-    addLog('settings', 'Dashboard settings updated.');
+    try { persistStateNowOrThrow(); }
+    catch (error) { state.settings = previous; throw new Error('Settings were not saved to persistent storage: ' + error.message); }
+    addLog('settings', 'Dashboard settings updated and persisted.');
     broadcast('state', { settings: safeSettings(), whatsapp: getWhatsAppSnapshot() });
-    res.json({ ok: true, settings: safeSettings() });
-  } catch (error) { res.status(400).json({ ok: false, error: error.message }); }
+    res.json({ ok: true, persisted: true, settings: safeSettings() });
+  } catch (error) { res.status(error.message.includes('persistent storage') ? 500 : 400).json({ ok: false, error: error.message, persisted: false }); }
 });
 
 app.post('/api/settings/gemini-key',requireDashboard,rateLimit({windowMs:60000,max:4,keyPrefix:'gemini-key'}),(req,res)=>{
@@ -947,6 +1040,9 @@ let waQrRefreshGuardTimer = null;
 let waQrIssuedAt = 0;
 let waQrExpiresAt = 0;
 let waQrRefreshPending = false;
+let waPairingCodeIssuedAt = 0;
+let waPairingCodeRefreshTimer = null;
+let waLinkRecoveryPromise = null;
 let geminiClient = null;
 const processedMessageIds = new Set();
 const chatQueues = new Map();
@@ -1046,6 +1142,16 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       const browser = await getBrowserRuntime();
       if (!browser.available) throw new Error(browser.reason);
 
+      const profileDir = path.join(AUTH_DIR, 'session-mjk-assistant');
+      const lockRecovery = clearStaleChromiumProfileLocks(profileDir, { hostname: os.hostname() });
+      if (lockRecovery.status === 'stale-lock-cleared') {
+        addLog('warning', 'Recovered stale Chromium singleton lock from the WhatsApp profile.', 'Removed only ' + lockRecovery.removed.join(', ') + '; previous host: ' + lockRecovery.ownerHost + '; PID: ' + lockRecovery.ownerPid + '. WhatsApp session data was preserved.');
+      } else if (lockRecovery.status === 'active-lock') {
+        throw new Error('The WhatsApp Chrome profile is owned by a live process (' + lockRecovery.ownerHost + ':' + lockRecovery.ownerPid + '). No profile files were changed.');
+      } else if (lockRecovery.status !== 'no-lock') {
+        addLog('warning', 'Chromium profile lock could not be safely classified; no profile files were changed.', lockRecovery.detail || lockRecovery.status);
+      }
+
       qrDataUrl = '';
       waAccount = '';
       setWhatsAppStatus('starting');
@@ -1108,6 +1214,8 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
           });
           if (waClient !== client) return;
           waPairingCode = '';
+          waPairingCodeIssuedAt = 0;
+          clearPairingCodeRefreshTimer();
           clearWhatsAppReadyTimer();
           clearQrRefreshTimer();
           clearQrRefreshGuardTimer();
@@ -1130,8 +1238,10 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         if (waClient !== client) return;
         waPairingCode = String(code || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
         if (!waPairingCode) return;
+        waPairingCodeIssuedAt = Date.now();
         clearQrState();
         clearWhatsAppReadyTimer();
+        schedulePairingCodeRefreshGuard(client, waPairingCodeIssuedAt);
         clearWhatsAppStartupTimer();
         setWhatsAppStatus('pairing_code');
         addLog('success', 'WhatsApp phone-number pairing code generated.', 'Enter it in WhatsApp → Linked devices → Link with phone number instead.');
@@ -1140,7 +1250,9 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         if (waClient !== client) return;
         clearWhatsAppStartupTimer();
         clearQrState();
+        clearPairingCodeRefreshTimer();
         waPairingCode = '';
+        waPairingCodeIssuedAt = 0;
         setWhatsAppStatus('authenticated');
         addLog('success', 'WhatsApp authentication succeeded. Waiting for the client to become ready.');
         scheduleReadyWatchdog(client);
@@ -1150,8 +1262,10 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         clearWhatsAppStartupTimer();
         clearWhatsAppReadyTimer();
         clearQrState();
+        clearPairingCodeRefreshTimer();
         reconnectAttempts = 0;
         waPairingCode = '';
+        waPairingCodeIssuedAt = 0;
         waPairingPhone = '';
         try { waAccount = client.info && client.info.wid ? client.info.wid.user : ''; } catch (_) { waAccount = ''; }
         setWhatsAppStatus('connected');
@@ -1162,7 +1276,9 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         clearWhatsAppStartupTimer();
         clearWhatsAppReadyTimer();
         clearQrState();
+        clearPairingCodeRefreshTimer();
         waPairingCode = '';
+        waPairingCodeIssuedAt = 0;
         setWhatsAppStatus('auth_failure', message || 'WhatsApp authentication failed. Scan a fresh QR code.');
         addLog('error', 'WhatsApp authentication failure.', String(message || 'No additional details').slice(0, 300));
       });
@@ -1174,7 +1290,9 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         clearWhatsAppStartupTimer();
         clearWhatsAppReadyTimer();
         clearQrState();
+        clearPairingCodeRefreshTimer();
         waPairingCode = '';
+        waPairingCodeIssuedAt = 0;
         const why = String(reasonText || 'unknown reason');
         addLog('warning', 'WhatsApp disconnected.', why);
         if (/^LOGOUT$/i.test(why.trim())) {
@@ -1234,6 +1352,8 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
     } catch (error) {
       clearWhatsAppStartupTimer();
       clearWhatsAppReadyTimer();
+      clearPairingCodeRefreshTimer();
+      waPairingCodeIssuedAt = 0;
       clearQrState();
       if (waClient === client) waClient = null;
       if (client) await safelyDestroyWhatsAppClient(client, 'Failed-start browser cleanup');
@@ -1263,6 +1383,8 @@ async function stopWhatsApp(logout = true) {
     if (logout) await safelyLogoutWhatsAppClient(current);
     else await safelyDestroyWhatsAppClient(current, 'Stopped browser cleanup');
   }
+  clearPairingCodeRefreshTimer();
+  waPairingCodeIssuedAt = 0;
   setWhatsAppStatus('disconnected');
   addLog('warning', logout ? 'WhatsApp was disconnected and logged out from this session.' : 'WhatsApp client stopped; saved login was retained.');
 }
@@ -1281,8 +1403,13 @@ app.post('/api/whatsapp/refresh-qr', requireDashboard, async (req, res) => {
   } catch (error) {
     clearQrRefreshGuardTimer();
     waQrRefreshPending = false;
-    addLog('error', 'Manual QR refresh failed.', error.stack || error.message);
-    res.status(500).json({ ok: false, error: 'Could not refresh this QR: ' + error.message });
+    addLog('error', 'Manual QR refresh failed; beginning controlled recovery.', error.stack || error.message);
+    const failedClient = waClient;
+    restartWhatsAppLinkSession(failedClient, '', 'Manual QR refresh request failed.').catch(recoveryError => {
+      addLog('error', 'Manual QR recovery failed.', recoveryError.stack || recoveryError.message || String(recoveryError));
+      planReconnect(recoveryError.message || 'Manual QR recovery failed.');
+    });
+    res.status(202).json({ ok: true, recovering: true, message: 'The QR refresh request failed. MJK is restarting the linking browser while preserving the saved WhatsApp profile.' });
   }
 });
 
@@ -1317,10 +1444,9 @@ async function startFreshWhatsAppQr() {
   await waCleanupPromise.catch(() => {});
 
   if (hadSavedSession && fs.existsSync(savedSessionDir)) {
-    fs.rmSync(savedSessionDir, { recursive: true, force: true });
-    addLog('warning', 'Old WhatsApp login profile cleared for a fresh QR link.', 'This was triggered by the dashboard CONNECT action while WhatsApp was not connected.');
+    addLog('info', 'Saved WhatsApp login profile retained during reconnect.', 'No WhatsApp authentication data was deleted. MJK will restore a valid saved session, or request a fresh QR if WhatsApp requires relinking.');
   } else {
-    addLog('info', 'No saved WhatsApp login profile needed clearing; starting a fresh QR link.');
+    addLog('info', 'No saved WhatsApp login profile exists; starting a fresh QR link.');
   }
 
   waClient = null;
@@ -1370,6 +1496,8 @@ app.post('/api/whatsapp/pair-code',requireDashboard,rateLimit({windowMs:60000,ma
     }
     waPairingPhone = phoneNumber;
     waPairingCode = '';
+    waPairingCodeIssuedAt = 0;
+    clearPairingCodeRefreshTimer();
     addLog('info', 'Dashboard requested WhatsApp phone-number pairing.', 'Number ending in ' + phoneNumber.slice(-4) + '.');
     startWhatsApp('dashboard-pair-code', phoneNumber).catch(error => {
       console.error('[MJK] Background WhatsApp pairing-code startup failed:', error.message);
@@ -1650,6 +1778,7 @@ function saveKnowledge(question, answer, source = 'owner') {
   const a = trimText(answer, 1800);
   if (q.length < 3 || a.length < 2) throw new Error('A teaching entry needs both a question and an answer.');
   const key = q.toLowerCase().replace(/\s+/g, ' ').trim();
+  const previousKnowledge = state.knowledge.slice();
   const existing = state.knowledge.findIndex(item => item.question.toLowerCase().replace(/\s+/g, ' ').trim() === key);
   const entry = { id: crypto.randomUUID(), question: q, answer: a, source, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
   if (existing >= 0) {
@@ -1657,8 +1786,9 @@ function saveKnowledge(question, answer, source = 'owner') {
     state.knowledge[existing] = entry;
   } else state.knowledge.push(entry);
   if (state.knowledge.length > MAX_KNOWLEDGE) state.knowledge.splice(0, state.knowledge.length - MAX_KNOWLEDGE);
-  saveStateSoon();
-  addLog('success', 'Knowledge base updated: ' + q.slice(0, 120));
+  try { persistStateNowOrThrow(); }
+  catch (error) { state.knowledge = previousKnowledge; throw new Error('Knowledge entry was not saved to persistent storage: ' + error.message); }
+  addLog('success', 'Knowledge base updated and persisted: ' + q.slice(0, 120));
   broadcast('knowledge', { count: state.knowledge.length });
   return entry;
 }
@@ -1669,11 +1799,13 @@ app.post('/api/teach', requireDashboard, (req, res) => {
   } catch (error) { res.status(400).json({ ok: false, error: error.message }); }
 });
 app.delete('/api/teach/:id', requireDashboard, (req, res) => {
+  const previousKnowledge = state.knowledge;
   const before = state.knowledge.length;
   state.knowledge = state.knowledge.filter(item => item.id !== req.params.id);
   if (before === state.knowledge.length) return res.status(404).json({ ok: false, error: 'Teaching entry not found.' });
-  saveStateSoon();
-  addLog('warning', 'A teaching entry was deleted from the knowledge base.');
+  try { persistStateNowOrThrow(); }
+  catch (error) { state.knowledge = previousKnowledge; return res.status(500).json({ ok: false, persisted: false, error: 'Teaching entry was not deleted from persistent storage: ' + error.message }); }
+  addLog('warning', 'A teaching entry was deleted and persisted.');
   res.json({ ok: true });
 });
 
@@ -1902,6 +2034,8 @@ app.get('/api/chats', requireDashboard, async (req, res) => {
   res.json({ chats: chats.slice(0, MAX_CONTACTS), connected: waStatus === 'connected', allowListMode: state.settings.allowChats.length > 0 });
 });
 app.post('/api/chats/control', requireDashboard, (req, res) => {
+  const previousSettings = structuredClone(state.settings);
+  const previousProfiles = structuredClone(state.chatProfiles);
   const id = trimText(req.body && req.body.id, 180);
   const action = String(req.body && req.body.action || '');
   if (!id || id.length > 180 || !/@(c\.us|g\.us|lid)$/.test(id)) return res.status(400).json({ ok: false, error: 'Invalid chat ID.' });
@@ -1919,15 +2053,18 @@ app.post('/api/chats/control', requireDashboard, (req, res) => {
     const profile = getProfile(id, '', '', id.endsWith('@g.us'));
     profile.paused = action === 'pause';
   } else return res.status(400).json({ ok: false, error: 'Unknown control action.' });
-  saveStateSoon();
-  addLog('settings', 'Chat control changed: ' + action + ' for ' + id);
-  res.json({ ok: true, settings: safeSettings() });
+  try { persistStateNowOrThrow(); }
+  catch (error) { state.settings = previousSettings; state.chatProfiles = previousProfiles; return res.status(500).json({ ok: false, persisted: false, error: 'Chat control was not saved: ' + error.message }); }
+  addLog('settings', 'Chat control changed and persisted: ' + action + ' for ' + id);
+  res.json({ ok: true, persisted: true, settings: safeSettings() });
 });
 app.post('/api/chats/clear-allowlist', requireDashboard, (req, res) => {
+  const previousAllowChats = state.settings.allowChats;
   state.settings.allowChats = [];
-  saveStateSoon();
+  try { persistStateNowOrThrow(); }
+  catch (error) { state.settings.allowChats = previousAllowChats; return res.status(500).json({ ok: false, persisted: false, error: 'Allow-list was not saved: ' + error.message }); }
   addLog('settings', 'Chat allow-list cleared; all non-excluded eligible chats can receive replies.');
-  res.json({ ok: true });
+  res.json({ ok: true, persisted: true });
 });
 app.get('/api/chat/:id', requireDashboard, (req, res) => {
   const id = req.params.id;
