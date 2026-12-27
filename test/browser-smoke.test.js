@@ -77,11 +77,28 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     page.setDefaultTimeout(10000);
     const pageErrors = [];
     const consoleErrors = [];
+    await page.setRequestInterception(true);
+    page.on('request', async request => {
+      const requestPath = new URL(request.url()).pathname;
+      try {
+        // Keep external WhatsApp/Gemini services out of CI while testing the
+        // real dashboard controls and their response handling.
+        if (requestPath === '/api/whatsapp/connect' || requestPath === '/api/whatsapp/pair-code') {
+          await request.respond({ status: 202, contentType: 'application/json', body: JSON.stringify({ ok: true, starting: true }) });
+        } else if (requestPath === '/api/gemini/test') {
+          await request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, httpStatus: 200, modelUsed: 'gemini-3.8-flash', latencyMs: 18 }) });
+        } else {
+          await request.continue();
+        }
+      } catch (_) {
+        if (!request.isInterceptResolutionHandled()) await request.continue().catch(() => {});
+      }
+    });
     page.on('pageerror', error => pageErrors.push(error.stack || error.message));
     page.on('console', message => {
       if (message.type() === 'error') {
         const value = message.text();
-        if (!/Failed to load resource|favicon\.ico/i.test(value)) consoleErrors.push(value);
+        if (!/Failed to load resource|favicon\\.ico/i.test(value)) consoleErrors.push(value);
       }
     });
 
@@ -145,16 +162,44 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
       assert.ok(!afterRefresh.includes('Opening your private control room'), route.path + ' stuck after hard refresh.');
     }
 
-    // Teach page ownership marker and settings' Gemini controls must be visible.
+    // Teach Bot must render the owner-only marker, save a lesson and show success.
     await page.goto(baseUrl + '/teach', { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#teachQuestion', { visible: true });
     assert.match(await page.$eval('#content', node => node.innerText), /OWNER ONLY/);
+    await page.type('#teachQuestion', 'What is the MJK CI test?');
+    await page.type('#teachAnswer', 'A private browser regression test.');
+    await page.click('#saveLesson');
+    await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('Knowledge saved.'));
+    assert.ok(await page.$eval('#toast', node => getComputedStyle(node).color), 'Toast text color should be defined.');
 
+    // Settings must receive server model configuration, use the custom chevron,
+    // save an encrypted key locally, and surface the Gemini test response.
     await page.goto(baseUrl + '/settings', { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#testGemini', { visible: true });
     const settingsText = await page.$eval('#content', node => node.innerText);
-    assert.match(settingsText, /gemini-3\.8-flash/i);
+    assert.match(settingsText, /gemini-3\\.8-flash/i);
     assert.match(settingsText, /GEMINI AI CONNECTION/i);
+    const chevron = await page.$eval('#replySpeed', node => getComputedStyle(node).backgroundImage);
+    assert.match(chevron, /data:image\\/svg\\+xml/i);
+    const testKey = 'AIzaSyCI-ONLY-NOT-A-REAL-KEY-12345';
+    await page.type('#geminiKey', testKey);
+    await page.click('#saveGemini');
+    await page.waitForFunction(() => document.querySelector('#geminiKey')?.value === '');
+    const encryptedKeyFile = path.join(dataDir, 'gemini-api-key.enc');
+    assert.ok(fs.existsSync(encryptedKeyFile), 'Gemini key was not written to the encrypted data file.');
+    assert.ok(!fs.readFileSync(encryptedKeyFile, 'utf8').includes(testKey), 'Gemini key was written in plaintext.');
+    await page.click('#testGemini');
+    await page.waitForFunction(() => document.querySelector('#geminiTestResult')?.textContent.includes('SUCCESS'));
+
+    // CONNECT and phone-number pairing controls must route requests and leave
+    // the dashboard responsive. CI stubs only the external WhatsApp provider.
+    await page.goto(baseUrl + '/dashboard', { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#topConnect', { visible: true });
+    await page.click('#topConnect');
+    await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('Connection process started.'));
+    await page.type('#pairPhone', '263771234567');
+    await page.click('#pairConnect');
+    await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('Pairing request started.'));
 
     // Exercise the actual local pause/resume endpoint through the visible control.
     const toggle = await page.$('#topBotToggle');
@@ -179,7 +224,7 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     await page.waitForFunction(async () => {
       const response = await fetch('/api/logs', { credentials: 'same-origin' });
       const data = await response.json();
-      return Array.isArray(data.logs) && data.logs.some(log => log.message === 'Logs cleared by administrator');
+      return Array.isArray(data.logs) && data.logs.length === 1 && data.logs[0].message === 'Logs cleared by administrator';
     }, { timeout: 10000 });
 
     // Lock dashboard must clear access and return to the login screen.
