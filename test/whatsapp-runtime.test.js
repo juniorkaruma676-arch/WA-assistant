@@ -142,3 +142,57 @@ test('server declares one Gemini response text extractor', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   assert.equal((server.match(/function extractGeminiText\(/g) || []).length, 1);
 });
+
+test('WhatsApp LID identifiers are not exposed as phone numbers', () => {
+  const result = extractInboundMetadata({
+    from: '51020554051771@lid',
+    body: 'Hello',
+    _data: { notifyName: 'Craig', sender: { id: '51020554051771@lid' } }
+  });
+  assert.equal(result.chatId, '51020554051771@lid');
+  assert.equal(result.isGroup, false);
+  assert.equal(result.senderNumber, '');
+  assert.equal(result.name, 'Craig');
+});
+
+test('sender number can be recovered from a standard contact JID string', () => {
+  const result = extractInboundMetadata({
+    from: '447700900555@c.us',
+    _data: { sender: { id: '447700900555@c.us' } }
+  });
+  assert.equal(result.senderNumber, '447700900555');
+});
+
+test('manual send API acknowledges queue without awaiting Puppeteer send', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const start = server.indexOf("app.post('/api/chats/send'");
+  const end = server.indexOf('function dailyReportText', start);
+  assert.ok(start >= 0 && end > start, 'The manual send API route must exist.');
+  const route = server.slice(start, end);
+  assert.match(route, /res\.status\(202\)\.json/);
+  assert.doesNotMatch(route, /await\s+sendWhatsAppMessage\(/);
+  assert.match(route, /sendPromise\.then\(/);
+});
+
+test('Gemini failures and WhatsApp delivery failures are counted separately', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const start = server.indexOf('async function processIncomingMessage');
+  const end = server.indexOf('function queueIncomingMessage', start);
+  const handler = server.slice(start, end);
+  assert.match(handler, /Gemini response generation failed/);
+  assert.match(handler, /recordDeliveryFailure\(chatId, 'AI reply'/);
+  assert.equal((server.match(/deliveryErrors/g) || []).length >= 2, true);
+});
+
+test('Puppeteer protocol calls have a bounded 20-second timeout', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.match(server, /WHATSAPP_PROTOCOL_TIMEOUT_MS = 20000/);
+  assert.match(server, /protocolTimeout: WHATSAPP_PROTOCOL_TIMEOUT_MS/);
+});
+
+test('manual send UI disables the button during queue submission and reports queue status', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.match(server, /button\.disabled=true;button\.textContent='QUEUING…'/);
+  assert.match(server, /Message queued for WhatsApp delivery/);
+  assert.match(server, /eventSource\.addEventListener\('send-status'/);
+});
