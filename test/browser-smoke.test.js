@@ -135,6 +135,18 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     assert.ok(await page.$('#content .hero'), 'Dashboard hero was not rendered.');
     assert.equal((await page.$eval('#content', node => node.innerText)).includes('Opening your private control room'), false);
 
+    // Inbox listing must be a fast local response, never a long Puppeteer call.
+    const inboxResult = await page.evaluate(async () => {
+      const started = performance.now();
+      const response = await fetch('/api/chats', { credentials: 'same-origin' });
+      const data = await response.json();
+      return { status: response.status, elapsedMs: performance.now() - started, data };
+    });
+    assert.equal(inboxResult.status, 200, 'The inbox API should return HTTP 200.');
+    assert.ok(inboxResult.elapsedMs < 1000, 'The inbox API must not wait on the WhatsApp browser.');
+    assert.ok(Array.isArray(inboxResult.data.chats), 'The inbox API must return a chat array.');
+    assert.equal(inboxResult.data.source, 'local-conversation-index');
+
     // The seven navigation destinations must render real content and survive a hard refresh.
     const routes = [
       { key: 'dashboard', path: '/dashboard', selector: '#content .hero' },
