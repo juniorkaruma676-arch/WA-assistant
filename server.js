@@ -35,6 +35,9 @@ const os = require('node:os');
 const { evaluateChatPolicy } = require('./src/policy/chat-policy');
 const { isEligibleInboundMessage, rememberMessageId } = require('./src/policy/message-guard');
 const { clearStaleChromiumProfileLocks } = require('./src/util/chromium-profile-locks');
+const { createSerialTaskQueue } = require('./src/util/serial-task-queue');
+const { buildChatList } = require('./src/whatsapp/chat-list');
+const { extractInboundMetadata } = require('./src/whatsapp/message-metadata');
 let puppeteer = null;
 try { puppeteer = require('puppeteer'); } catch (_) { /* Report a clear diagnostic when WhatsApp is requested. */ }
 
@@ -337,7 +340,7 @@ try {
 }
 
 const APP_NAME = 'MJK ASSISTANT';
-const APP_VERSION = '1.3.2';
+const APP_VERSION = '1.3.3';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '.mjk-data'));
@@ -345,6 +348,10 @@ const AUTH_DIR = path.join(DATA_DIR, 'whatsapp-auth');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
+const parsedGeminiTimeoutMs = Number(process.env.GEMINI_REQUEST_TIMEOUT_MS || 30000);
+const GEMINI_REQUEST_TIMEOUT_MS = Number.isFinite(parsedGeminiTimeoutMs)
+  ? Math.max(10000, Math.min(60000, parsedGeminiTimeoutMs))
+  : 30000;
 const APP_TIMEZONE = process.env.APP_TIMEZONE || 'Africa/Harare';
 const DEFAULT_COUNTRY_CODE = String(process.env.DEFAULT_COUNTRY_CODE || '263').replace(/[^0-9]/g, '') || '263';
 const GEMINI_KEY_FILE = path.join(DATA_DIR, 'gemini-api-key.enc');
@@ -404,6 +411,7 @@ const DEFAULT_STATE = {
   metrics: { totalMessages: 0, totalReplies: 0, totalHandovers: 0, aiErrors: 0 },
   daily: { date: '', incoming: 0, replies: 0, byChat: {} },
   dailyDigestSent: '',
+  dailyDigestAttempted: '',
   logs: [],
   knowledge: [],
   chatProfiles: {},
@@ -1046,6 +1054,7 @@ let waLinkRecoveryPromise = null;
 let geminiClient = null;
 const processedMessageIds = new Set();
 const chatQueues = new Map();
+const whatsappOutboundQueue = createSerialTaskQueue({ maxPending: 40 });
 const spamTrackers = new Map();
 const handoverNotifyAt = new Map();
 pruneStoredContactState();
@@ -1745,7 +1754,10 @@ async function getGeminiClient() {
     const module = await import('@google/genai');
     const GoogleGenAI = module.GoogleGenAI || (module.default && module.default.GoogleGenAI);
     if (!GoogleGenAI) throw new Error('Could not load Google Gen AI SDK. Run npm install @google/genai.');
-    geminiClient = new GoogleGenAI({ apiKey: key });
+    geminiClient = new GoogleGenAI({
+      apiKey: key,
+      httpOptions: { timeout: GEMINI_REQUEST_TIMEOUT_MS, retryOptions: { attempts: 1 } }
+    });
   }
   return geminiClient;
 }
@@ -1757,30 +1769,42 @@ function extractGeminiText(response){
  }
  return String(output||'').trim();
 }
-function extractGeminiText(response){
- let output=response&&response.text;
- if(typeof output==='function')output=output.call(response);
- if(!output&&response&&Array.isArray(response.candidates)){
-  output=response.candidates.flatMap(candidate=>candidate&&candidate.content&&Array.isArray(candidate.content.parts)?candidate.content.parts:[]).map(part=>part&&part.text||'').filter(Boolean).join(' ');
- }
- return String(output||'').trim();
-}
-async function generateGeminiContentWithFallback(ai,prompt){
- const models=Array.from(new Set([GEMINI_MODEL,GEMINI_FALLBACK_MODEL].filter(Boolean)));let lastError=null;
- for(let i=0;i<models.length;i++){const model=models[i];for(let attempt=0;attempt<3;attempt++){
-  try{
-   const result=await ai.models.generateContent({model,contents:prompt,config:{maxOutputTokens:1200}});
-   if(!extractGeminiText(result)){
-    lastError=new Error('Gemini model '+model+' returned no text content.');
-    if(i+1<models.length){addLog('warning','Gemini primary model returned an empty response; switching to fallback.','Primary: '+model+'; fallback: '+models[i+1]);break;}
-    throw lastError;
-   }
-   return {result,model};
-  }catch(error){lastError=error;const status=geminiStatusCode(error);if(error.message&&/returned no text content/.test(error.message)){if(i+1<models.length)break;throw error;}if(status!==429&&status!==503)throw error;if(attempt<2){await delay(500*(2**attempt));continue}
-   if(i+1<models.length)addLog('warning','Primary Gemini model unavailable after retries; switching to fallback.','Primary: '+model+'; fallback: '+models[i+1]+'; HTTP: '+status);
+async function generateGeminiContentWithFallback(ai, prompt) {
+  const models = Array.from(new Set([GEMINI_MODEL, GEMINI_FALLBACK_MODEL].filter(Boolean)));
+  let lastError = null;
+  for (let index = 0; index < models.length; index += 1) {
+    const model = models[index];
+    try {
+      const result = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          maxOutputTokens: 1200,
+          httpOptions: { timeout: GEMINI_REQUEST_TIMEOUT_MS, retryOptions: { attempts: 1 } }
+        }
+      });
+      if (!extractGeminiText(result)) {
+        lastError = new Error('Gemini model ' + model + ' returned no text content.');
+        if (index + 1 < models.length) {
+          addLog('warning', 'Gemini primary model returned an empty response; switching to fallback.', 'Primary: ' + model + '; fallback: ' + models[index + 1]);
+          continue;
+        }
+        throw lastError;
+      }
+      return { result, model };
+    } catch (error) {
+      lastError = error;
+      const status = geminiStatusCode(error);
+      if (status === 429 || status === 503) {
+        if (index + 1 < models.length) {
+          addLog('warning', 'Gemini model is temporarily unavailable; switching to fallback.', 'Model: ' + model + '; fallback: ' + models[index + 1] + '; HTTP: ' + status);
+          continue;
+        }
+      }
+      throw error;
+    }
   }
- }}
- throw lastError||new Error('Gemini generation failed.');
+  throw lastError || new Error('Gemini generation failed.');
 }
 async function callGemini(prompt, useSearch = false) {
   const ai = await getGeminiClient();
@@ -1901,11 +1925,30 @@ function replyDelay() {
   return 1100 + Math.floor(Math.random() * 800);
 }
 function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+async function sendWhatsAppMessage(chatId, text, options = {}) {
+  const destination = trimText(chatId, 180);
+  const body = trimText(text, 5500);
+  if (!destination || !body) throw new Error('WhatsApp message destination and body are required.');
+  return whatsappOutboundQueue.run(async () => {
+    const client = waClient;
+    if (!client || waStatus !== 'connected') throw new Error('WhatsApp is not connected.');
+    const waitMs = Number(options.delayMs || 0);
+    if (waitMs > 0) await delay(Math.max(0, Math.min(5000, waitMs)));
+    if (client !== waClient || waStatus !== 'connected') throw new Error('WhatsApp disconnected before this queued message could be sent.');
+    return client.sendMessage(destination, body);
+  });
+}
 async function sendOwnerNotice(text) {
   const to = ownerChatId();
   if (!to || !waClient || waStatus !== 'connected') return false;
-  try { await waClient.sendMessage(to, stripEmoji(text).slice(0, 1000)); return true; }
-  catch (error) { addLog('error', 'Could not notify owner: ' + error.message); return false; }
+  try {
+    await sendWhatsAppMessage(to, stripEmoji(text).slice(0, 1000));
+    return true;
+  } catch (error) {
+    const level = error && error.code === 'OUTBOUND_QUEUE_FULL' ? 'warning' : 'error';
+    addLog(level, 'Owner WhatsApp notification delivery was not confirmed.', error.message || String(error));
+    return false;
+  }
 }
 async function notifyHandover(chatId, profile, message) {
   const now = Date.now();
@@ -1921,8 +1964,7 @@ async function sendBotReply(chatId, text, profile) {
   if (!waClient || waStatus !== 'connected') throw new Error('WhatsApp is not connected.');
   const body = stripEmoji(text).slice(0, 5500).trim();
   if (!body) throw new Error('Empty message blocked.');
-  await delay(replyDelay());
-  await waClient.sendMessage(chatId, body);
+  await sendWhatsAppMessage(chatId, body, { delayMs: replyDelay() });
   appendConversation(chatId, 'assistant', body);
   profile.replyHistory = (profile.replyHistory || []).concat([body]).slice(-MAX_REPLY_MEMORY);
   profile.lastOutboundAt = new Date().toISOString();
@@ -2008,20 +2050,24 @@ async function handleSpecialCommand(message, chatId, profile, senderNumber, isOw
 }
 
 async function processIncomingMessage(message) {
-  const body=trimText(message&&message.body,2500);
-  if(!isEligibleInboundMessage(message,body))return; // block self, status, broadcast, newsletter and channel messages
+  const body = trimText(message && message.body, 2500);
+  if (!isEligibleInboundMessage(message, body)) return; // block self, status, broadcast, newsletter and channel messages
   const messageId = message.id && (message.id._serialized || message.id.id) ? (message.id._serialized || message.id.id) : '';
-  if(messageId&&rememberMessageId(messageId,processedMessageIds,2500))return;
-  const chatId = String(message.from || '');
+  if (messageId && rememberMessageId(messageId, processedMessageIds, 2500)) return;
+
+  // Keep the inbound hot path local. getChat()/getContact() execute inside the
+  // WhatsApp Web page via Puppeteer; calling them for every message competes
+  // with message delivery and sendMessage() on the same Chrome connection.
+  const rawChatId = String(message && message.from || '');
+  if (!rawChatId || rawChatId === 'status@broadcast') return;
+  const knownProfile = state.chatProfiles[rawChatId] || {};
+  const metadata = extractInboundMetadata(message, knownProfile);
+  const chatId = metadata.chatId;
   if (!chatId || chatId === 'status@broadcast') return;
-  let chat = null; let contact = null;
-  try { chat = await message.getChat(); } catch (_) {}
-  try { contact = await message.getContact(); } catch (_) {}
-  const isGroup = Boolean((chat && chat.isGroup) || chatId.endsWith('@g.us'));
-  const senderId = isGroup ? String(message.author || '') : chatId;
-  const senderNumber = normalizeNumber((contact && contact.number) || senderId.split('@')[0]);
-  const name = cleanPhoneLabel((contact && (contact.pushname || contact.name || contact.shortName)) || (chat && chat.name) || (isGroup ? 'Group member' : 'Unknown contact'));
-  const profile = getProfile(chatId, name, senderNumber, isGroup);
+  const isGroup = metadata.isGroup;
+  const senderNumber = metadata.senderNumber;
+  const name = cleanPhoneLabel(metadata.name || (isGroup ? 'WhatsApp group' : senderNumber || 'Unknown contact'));
+  const profile = getProfile(chatId, name, isGroup ? '' : senderNumber, isGroup);
   profile.lastInboundAt = new Date().toISOString();
   profile.totalIn = (profile.totalIn || 0) + 1;
   profile.mood = detectMood(body);
@@ -2037,7 +2083,7 @@ async function processIncomingMessage(message) {
   addLog('message', (isGroup ? '[GROUP] ' : '') + name + ': ' + logText);
   broadcast('incoming', { chatId, name, text: body, time: profile.lastInboundAt, mood: profile.mood });
 
-  const owner = isOwnerNumber(senderNumber);
+  const owner = isOwnerNumber(senderNumber) || chatId === ownerChatId();
   if (await handleSpecialCommand(message, chatId, profile, senderNumber, owner)) return;
   if (!allowedToReply(chatId, isGroup)) return;
   if (!owner && spamIsCoolingDown(chatId)) return;
@@ -2068,36 +2114,18 @@ function queueIncomingMessage(message) {
   current.finally(() => { if (chatQueues.get(key) === current) chatQueues.delete(key); });
 }
 
-app.get('/api/chats', requireDashboard, async (req, res) => {
-  let chats = [];
-  if (waClient && waStatus === 'connected') {
-    try {
-      const source = await waClient.getChats();
-      chats = source.map(chat => {
-        const id = chat.id && chat.id._serialized ? chat.id._serialized : '';
-        const profile = state.chatProfiles[id] || {};
-        return {
-          id,
-          name: cleanPhoneLabel(chat.name || profile.name || (chat.id && chat.id.user) || 'Unknown chat'),
-          phone: profile.phone || (chat.id && chat.id.user) || '',
-          isGroup: Boolean(chat.isGroup),
-          unreadCount: Number(chat.unreadCount || 0),
-          timestamp: chat.timestamp || 0,
-          allowed: state.settings.allowChats.includes(id),
-          excluded: state.settings.excludeChats.includes(id),
-          paused: Boolean(profile.paused),
-          totalIn: profile.totalIn || 0,
-          totalOut: profile.totalOut || 0
-        };
-      }).filter(chat => chat.id && !chat.id.includes('status@broadcast'));
-    } catch (error) { addLog('warning', 'Could not list WhatsApp chats: ' + error.message); }
-  }
-  const seen = new Set(chats.map(chat => chat.id));
-  for (const [id, profile] of Object.entries(state.chatProfiles)) {
-    if (!seen.has(id)) chats.push({ id, name: profile.name || id, phone: profile.phone || '', isGroup: Boolean(profile.isGroup), unreadCount: 0, timestamp: Date.parse(profile.lastInboundAt || 0) / 1000, allowed: state.settings.allowChats.includes(id), excluded: state.settings.excludeChats.includes(id), paused: Boolean(profile.paused), totalIn: profile.totalIn || 0, totalOut: profile.totalOut || 0 });
-  }
-  chats.sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
-  res.json({ chats: chats.slice(0, MAX_CONTACTS), connected: waStatus === 'connected', allowListMode: state.settings.allowChats.length > 0 });
+app.get('/api/chats', requireDashboard, (req, res) => {
+  // Serve the local conversation index immediately. Never call waClient.getChats()
+  // from an HTTP request: that remote browser evaluation can take minutes and
+  // starve the same Puppeteer session used for incoming and outgoing messages.
+  const chats = buildChatList(state.chatProfiles, state.settings, MAX_CONTACTS);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    chats,
+    connected: waStatus === 'connected',
+    allowListMode: state.settings.allowChats.length > 0,
+    source: 'local-conversation-index'
+  });
 });
 app.post('/api/chats/control', requireDashboard, (req, res) => {
   const previousSettings = structuredClone(state.settings);
@@ -2161,7 +2189,7 @@ app.post('/api/chats/send',requireDashboard,rateLimit({windowMs:10000,max:8,keyP
   if (!chatId || !/@(c\.us|g\.us|lid)$/.test(chatId) || !body) return res.status(400).json({ ok: false, error: 'Choose a chat and enter a message.' });
   if (!waClient || waStatus !== 'connected') return res.status(503).json({ ok: false, error: 'WhatsApp is not connected.' });
   try {
-    await waClient.sendMessage(chatId, body);
+    await sendWhatsAppMessage(chatId, body);
     const profile = getProfile(chatId, '', '', chatId.endsWith('@g.us'));
     appendConversation(chatId, 'assistant', body);
     profile.lastOutboundAt = new Date().toISOString();
@@ -2190,10 +2218,22 @@ setInterval(async () => {
     const p = getHarareParts();
     const today = p.year + '-' + p.month + '-' + p.day;
     const hour = Number(p.hour);
-    if (!state.settings.dailyDigestEnabled || hour !== Number(state.settings.dailyDigestHour) || state.dailyDigestSent === today) return;
+    if (!state.settings.dailyDigestEnabled || hour !== Number(state.settings.dailyDigestHour)) return;
+    if (state.dailyDigestSent === today || state.dailyDigestAttempted === today) return;
     if (!ownerChatId() || waStatus !== 'connected') return;
+
+    // Mark the attempt before sending. Puppeteer sendMessage timeouts can have
+    // ambiguous delivery state; retrying every minute could duplicate a report.
+    state.dailyDigestAttempted = today;
+    saveStateSoon();
     const sent = await sendOwnerNotice(dailyReportText());
-    if (sent) { state.dailyDigestSent = today; saveStateSoon(); addLog('success', 'Daily owner report delivered.'); }
+    if (sent) {
+      state.dailyDigestSent = today;
+      saveStateSoon();
+      addLog('success', 'Daily owner report delivered.');
+    } else {
+      addLog('warning', 'Daily owner report delivery was not confirmed; automatic duplicate retries are disabled for today.');
+    }
   } catch (error) { addLog('error', 'Daily report scheduler error: ' + error.message); }
 }, 60000).unref();
 

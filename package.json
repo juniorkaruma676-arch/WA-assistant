@@ -1,6 +1,6 @@
 {
   "name": "mjk-assistant",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "private": true,
   "description": "MJK Assistant WhatsApp assistant",
   "engines": {
@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check src/policy/chat-policy.js && node --check src/policy/message-guard.js && node --check src/util/chromium-profile-locks.js",
+    "check": "node --check server.js && node --check src/policy/chat-policy.js && node --check src/policy/message-guard.js && node --check src/util/chromium-profile-locks.js && node --check src/util/serial-task-queue.js && node --check src/whatsapp/chat-list.js && node --check src/whatsapp/message-metadata.js",
     "test": "node --test",
     "test:browser": "node --test test/browser-smoke.test.js"
   },

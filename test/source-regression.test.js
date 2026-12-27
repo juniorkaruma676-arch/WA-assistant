@@ -3,6 +3,6 @@ test('health and SPA routes',()=>{for(const p of ['/healthz','/login','/dashboar
 test('no deprecated Gemini sampling or thinking budget params',()=>assert.doesNotMatch(s,/temperature\s*:|top_p\s*:|top_k\s*:|thinking_budget\s*:/));
 test('Gemini key is encrypted not written to dotenv',()=>{assert.equal(s.includes('saveGeminiKeyToEnvFile'),false);assert.ok(s.includes('aes-256-gcm'))});
 test('primary and fallback model env vars',()=>{assert.ok(s.includes('process.env.GEMINI_MODEL'));assert.ok(s.includes('process.env.GEMINI_FALLBACK_MODEL'))});
-test('message guard and dedupe are integrated',()=>{assert.ok(s.includes('isEligibleInboundMessage(message,body)'));assert.ok(s.includes('rememberMessageId(messageId,processedMessageIds,2500)'))});
+test('message guard and dedupe are integrated',()=>{assert.ok(s.includes('isEligibleInboundMessage(message'));assert.ok(s.includes('rememberMessageId(messageId'))});
 test('clear logs audits administrator',()=>assert.ok(s.includes('Logs cleared by administrator')));
 test('Gemini test endpoint is wired to UI',()=>{assert.ok(s.includes('/api/gemini/test'));assert.ok(s.includes('id="testGemini"'))});
