@@ -6,7 +6,7 @@
  *
  * What is intentionally kept in this file:
  * - Express HTTP server + complete embedded dashboard (HTML/CSS/JS)
- * - WhatsApp Web client lifecycle, QR, LocalAuth and reconnect manager
+ * - Baileys WhatsApp WebSocket lifecycle, QR, persistent auth and reconnect manager
  * - Gemini AI personality, memory, intent hints, retrieval and output safety
  * - Admin login, API routes, settings, teaching, chat controls, reports and logs
  *
@@ -17,7 +17,7 @@
  * Optional environment variables: GEMINI_API_KEY, DASHBOARD_PASSWORD,
  * OWNER_NUMBER, DATA_DIR, GEMINI_MODEL, and PORT.
  *
- * IMPORTANT: whatsapp-web.js is an unofficial WhatsApp Web automation library.
+ * IMPORTANT: Baileys is an unofficial WhatsApp WebSocket library.
  * No timing, warm-up, or rate-limit setting can guarantee an account won't be
  * restricted. Do not use this to evade platform enforcement or send unsolicited
  * messages. For a product you sell, prefer Meta's official WhatsApp Business API.
@@ -31,7 +31,6 @@ const crypto = require('node:crypto');
 const http = require('node:http');
 const express = require('express');
 const QRCode = require('qrcode');
-const os = require('node:os');
 const { evaluateChatPolicy } = require('./src/policy/chat-policy');
 const { isEligibleInboundMessage, rememberMessageId } = require('./src/policy/message-guard');
 const { createSerialTaskQueue } = require('./src/util/serial-task-queue');
@@ -65,7 +64,6 @@ const MAX_REPLY_MEMORY = 10;
 const WHATSAPP_START_TIMEOUT_MS = 120000;
 const WHATSAPP_INIT_TIMEOUT_MS = 90000;
 const WHATSAPP_READY_TIMEOUT_MS = 120000;
-const WHATSAPP_PROTOCOL_TIMEOUT_MS = 20000;
 const QR_REFRESH_WINDOW_MS = 60000;
 const QR_REFRESH_AT_MS = 40000;
 const QR_REFRESH_GUARD_MS = 15000;
@@ -201,7 +199,7 @@ function scheduleQrRefreshGuard(client) {
     waQrRefreshGuardTimer = null;
     if (client !== waClient || !waQrRefreshPending || waStatus !== 'qr' || intentionalDisconnect) return;
     waQrRefreshPending = false;
-    addLog('error', 'WhatsApp did not emit a replacement QR before the refresh watchdog expired.', 'Starting controlled browser recovery. The saved WhatsApp profile will be retained.');
+    addLog('error', 'WhatsApp did not emit a replacement QR before the refresh watchdog expired.', 'Starting controlled WebSocket recovery. The saved WhatsApp WebSocket credentials will be retained.');
     broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
     restartWhatsAppLinkSession(client, '', 'QR refresh did not produce a replacement code.').catch(error => {
       addLog('error', 'Automatic QR recovery failed.', error.stack || error.message || String(error));
@@ -1009,51 +1007,20 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       let initTimer;
       let browserDiagnosticsTimer;
       const initializePromise = client.initialize();
-      // Attach diagnostics as soon as whatsapp-web.js exposes its Puppeteer page.
-      // These events identify whether a timeout is Chrome startup, WhatsApp page
-      // JavaScript, or failed outbound requests without logging query tokens.
-      browserDiagnosticsTimer = setInterval(() => {
-        const page = client && client.pupPage;
-        if (!page || page.__mjkDiagnosticsAttached) return;
-        page.__mjkDiagnosticsAttached = true;
-        page.on('pageerror', error => {
-          if (waClient === client) addLog('error', 'WhatsApp Web page JavaScript error.', String(error && (error.stack || error.message) || error).slice(0, 500));
-        });
-        page.on('console', message => {
-          if (waClient === client && message.type() === 'error') {
-            addLog('warning', 'WhatsApp Web browser console error.', String(message.text() || '').slice(0, 350));
-          }
-        });
-        page.on('requestfailed', request => {
-          if (waClient !== client) return;
-          let host = 'unknown host';
-          try { host = new URL(request.url()).host; } catch (_) {}
-          const failure = request.failure();
-          addLog('warning', 'WhatsApp Web network request failed.', host + ' — ' + String(failure && failure.errorText || 'request failed').slice(0, 180));
-        });
-        page.on('domcontentloaded', () => {
-          if (waClient === client) addLog('info', 'WhatsApp Web document loaded.', String(page.url() || '').split('?')[0].slice(0, 180));
-        });
-        addLog('info', 'WhatsApp browser page diagnostics attached.');
-      }, 250);
-      if (browserDiagnosticsTimer.unref) browserDiagnosticsTimer.unref();
       try {
         await Promise.race([
           initializePromise,
           new Promise((_, reject) => {
             initTimer = setTimeout(() => {
-              const page = client && client.pupPage;
-              let pageState = 'Puppeteer page not exposed by whatsapp-web.js.';
-              try { if (page) pageState = 'Page URL: ' + String(page.url() || 'blank').split('?')[0] + '; closed: ' + page.isClosed(); } catch (_) {}
-              reject(new Error('Puppeteer initialize() did not finish within ' + Math.round(WHATSAPP_INIT_TIMEOUT_MS / 1000) + ' seconds. ' + pageState));
+              reject(new Error('WhatsApp WebSocket initialization did not finish within ' +
+                Math.round(WHATSAPP_INIT_TIMEOUT_MS / 1000) + ' seconds.'));
             }, WHATSAPP_INIT_TIMEOUT_MS);
           })
         ]);
       } finally {
         if (initTimer) clearTimeout(initTimer);
-        if (browserDiagnosticsTimer) clearInterval(browserDiagnosticsTimer);
       }
-      addLog('info', 'Puppeteer initialize() returned. Waiting for WhatsApp QR/authentication event.');
+      addLog('info', 'WhatsApp WebSocket initialized. Waiting for QR/authentication event.');
       return { ok: true, status: waStatus };
     } catch (error) {
       clearWhatsAppStartupTimer();
@@ -1065,8 +1032,8 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       if (client) await safelyDestroyWhatsAppClient(client, 'Failed-start socket cleanup');
       qrDataUrl = '';
       setWhatsAppStatus('error', error.message || 'WhatsApp startup failed.');
-      addLog('error', 'WhatsApp browser startup failed.', error.stack || error.message || String(error));
-      const savedProfilePath = path.join(AUTH_DIR, 'session-mjk-assistant');
+      addLog('error', 'WhatsApp WebSocket startup failed.', error.stack || error.message || String(error));
+      const savedProfilePath = path.join(AUTH_DIR, 'session-mjk-assistant-baileys');
       const shouldFallBackToFreshQr =
         reason === 'saved-session-restore' &&
         fs.existsSync(savedProfilePath) &&
@@ -1619,8 +1586,8 @@ async function sendWhatsAppMessage(chatId, text, options = {}) {
       const errorText = trimText(error && error.message || error, 450);
       addLog('error', 'WhatsApp outbound send failed.', 'elapsedMs=' + (Date.now() - startedAt) + '; queueWaitMs=' + (startedAt - enqueuedAt) + '; ' + errorText);
       if (client === waClient && /Runtime\\.callFunctionOn timed out|Protocol error.*timed out|Target closed|Session closed|Execution context was destroyed|WebSocket.*closed/i.test(errorText)) {
-        addLog('warning', 'WhatsApp Web stopped responding during a send; restoring the saved session without deleting its login.', errorText);
-        planReconnect('WhatsApp Web browser command timed out during an outbound send.');
+        addLog('warning', 'WhatsApp socket stopped responding during a send; restoring saved credentials without deleting the session.', errorText);
+        planReconnect('WhatsApp WebSocket command timed out during an outbound send.');
       }
       throw error;
     }
