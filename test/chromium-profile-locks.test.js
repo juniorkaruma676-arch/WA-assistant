@@ -45,8 +45,8 @@ test('preserves a same-host lock while its PID is alive', () => {
     });
 
     assert.equal(result.status, 'active-lock');
-    assert.equal(fs.existsSync(path.join(profile, 'SingletonLock')), true);
-    assert.equal(fs.existsSync(path.join(profile, 'SingletonSocket')), true);
+    assert.equal(fs.lstatSync(path.join(profile, 'SingletonLock')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(profile, 'SingletonSocket')).isSymbolicLink(), true);
     assert.equal(fs.readFileSync(path.join(profile, 'SingletonCookie'), 'utf8'), 'cookie');
   } finally {
     fs.rmSync(profile, { recursive: true, force: true });
