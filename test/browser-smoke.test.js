@@ -98,7 +98,7 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     page.on('console', message => {
       if (message.type() === 'error') {
         const value = message.text();
-        if (!/Failed to load resource|favicon\\.ico/i.test(value)) consoleErrors.push(value);
+        if (!/Failed to load resource|favicon\.ico/i.test(value)) consoleErrors.push(value);
       }
     });
 
@@ -177,7 +177,7 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     await page.goto(baseUrl + '/settings', { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#testGemini', { visible: true });
     const settingsText = await page.$eval('#content', node => node.innerText);
-    assert.match(settingsText, /gemini-3\\.8-flash/i);
+    assert.match(settingsText, /gemini-3\.8-flash/i);
     assert.match(settingsText, /GEMINI AI CONNECTION/i);
     const chevron = await page.$eval('#replySpeed', node => getComputedStyle(node).backgroundImage);
     assert.match(chevron, /data:image.*svg/i);
