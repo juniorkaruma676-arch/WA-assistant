@@ -1443,10 +1443,20 @@ async function startFreshWhatsAppQr() {
   if (waClient) await stopWhatsApp(false);
   await waCleanupPromise.catch(() => {});
 
+  // CONNECT is explicitly a fresh-link action. Keep the previous LocalAuth
+  // profile as a recoverable backup, but never let it suppress the new QR.
+  // This avoids silently treating an old/stale login as an already-linked bot.
+  let previousProfileBackup = '';
   if (hadSavedSession && fs.existsSync(savedSessionDir)) {
-    addLog('info', 'Saved WhatsApp login profile retained during reconnect.', 'No WhatsApp authentication data was deleted. MJK will restore a valid saved session, or request a fresh QR if WhatsApp requires relinking.');
+    previousProfileBackup = path.join(AUTH_DIR, 'session-mjk-assistant.backup-' + Date.now());
+    fs.renameSync(savedSessionDir, previousProfileBackup);
+    addLog(
+      'warning',
+      'Previous WhatsApp login profile safely backed up before fresh linking.',
+      'Backup folder: ' + path.basename(previousProfileBackup) + '. No WhatsApp authentication data was deleted.'
+    );
   } else {
-    addLog('info', 'No saved WhatsApp login profile exists; starting a fresh QR link.');
+    addLog('info', 'No previous WhatsApp login profile exists; starting a fresh QR link.');
   }
 
   waClient = null;
@@ -2131,10 +2141,16 @@ setInterval(async () => {
   } catch (error) { addLog('error', 'Daily report scheduler error: ' + error.message); }
 }, 60000).unref();
 
-// Session restoration: LocalAuth only works when DATA_DIR is on durable storage.
-if (fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'))) {
-  setTimeout(() => startWhatsApp('saved-session-restore').catch(() => {}), 2500).unref();
-}
+// Start the WhatsApp bridge on every server boot. A saved LocalAuth profile
+// is restored when present; a genuinely new installation immediately enters
+// the QR state instead of waiting for the dashboard's CONNECT button.
+const whatsappProfileExistsAtBoot = fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'));
+setTimeout(() => {
+  const bootReason = whatsappProfileExistsAtBoot ? 'saved-session-restore' : 'fresh-default-start';
+  startWhatsApp(bootReason).catch(error => {
+    console.error('[MJK] WhatsApp automatic boot start failed:', error.message || String(error));
+  });
+}, 2500).unref();
 
 const server = http.createServer(app);
 server.requestTimeout = 30000;
