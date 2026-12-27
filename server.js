@@ -274,7 +274,7 @@ function scheduleQrAutoRefresh(client) {
     if (client !== waClient || waStatus !== 'qr' || intentionalDisconnect) return;
     waQrRefreshPending = true;
     broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
-    addLog('info', 'QR reached its 60-second refresh window; requesting a fresh WhatsApp QR without restarting Chrome.');
+    addLog('info', 'QR reached its refresh window; restarting only the unlinked WebSocket to request a fresh code.');
     try { await requestWhatsAppQrRefresh(client); scheduleQrRefreshGuard(client); }
     catch (error) {
       clearQrRefreshGuardTimer();
@@ -609,7 +609,7 @@ function getWhatsAppSnapshot() {
     libraryVersion: WA_COMPATIBILITY.version,
     libraryCompatible: WA_COMPATIBILITY.ready,
     libraryError: WA_COMPATIBILITY.ready ? '' : WA_COMPATIBILITY.error,
-    sessionSaved: fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant')) && ['authenticated', 'recovering', 'connected'].includes(waStatus)
+    sessionSaved: fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant-baileys')) && ['authenticated', 'recovering', 'connected'].includes(waStatus)
   };
 }
 async function overviewPayload() {
@@ -827,8 +827,8 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         await safelyDestroyWhatsAppClient(previousClient, 'Previous WhatsApp socket cleanup');
       }
 
-      if (!Client || !LocalAuth) throw new Error('whatsapp-web.js is not installed correctly. Check the Render Build Command and deploy again.');
-      if (!WA_COMPATIBILITY.ready) throw new Error('WhatsApp Web compatibility patch is not ready: ' + WA_COMPATIBILITY.error + ' Check the pinned WhatsApp dependency in the Render Build Command.');
+      if (!Client || !LocalAuth) throw new Error('The native WhatsApp WebSocket transport is not installed correctly. Check the Render Build Command and deploy again.');
+      if (!WA_COMPATIBILITY.ready) throw new Error('WhatsApp WebSocket transport is not ready: ' + WA_COMPATIBILITY.error);
 
       const browser = await getBrowserRuntime();
       if (!browser.available) throw new Error(browser.reason);
@@ -993,10 +993,10 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       // Do not let an unresponsive browser leave the dashboard stuck on STARTING forever.
       waStartupTimer = setTimeout(() => {
         if (waStatus !== 'starting' || waClient !== client) return;
-        const message = 'WhatsApp Web did not produce a QR code within 120 seconds. Check the WhatsApp Web compatibility log, Render memory and outbound network access.';
+        const message = 'WhatsApp did not produce a QR code within 120 seconds. Check the WebSocket connection and outbound network access.';
         waClient = null;
         setWhatsAppStatus('error', message);
-        addLog('error', 'WhatsApp startup watchdog expired.', message);
+        addLog('error', 'WhatsApp WebSocket startup watchdog expired.', message);
         // Do not start another Chrome until the timed-out browser has actually
         // been destroyed; otherwise LocalAuth can fail with SingletonLock.
         (async () => {
@@ -1150,8 +1150,7 @@ async function startFreshWhatsAppQr() {
     await stopWhatsApp(false);
   }
 
-  // Destroying Chrome should reject/settle initialize(). Do not delete the
-  // profile while an old browser may still be using it.
+  // Closing the old WebSocket must settle initialize() before its auth files move.
   if (pendingInit) {
     let timeoutId;
     await Promise.race([
@@ -1164,13 +1163,13 @@ async function startFreshWhatsAppQr() {
     ]).finally(() => clearTimeout(timeoutId));
   }
 
-  // The first stop may happen while startWhatsApp() is still checking Chrome
-  // and has not assigned waClient yet. Check again after initialization settles.
+  // The first stop may happen while startWhatsApp() is still loading its adapter.
+  // Check again after initialization settles.
   if (waClient) await stopWhatsApp(false);
   await waCleanupPromise.catch(() => {});
 
-  // CONNECT is explicitly a fresh-link action. Keep the previous LocalAuth
-  // profile as a recoverable backup, but never let it suppress the new QR.
+  // CONNECT is explicitly a fresh-link action. Keep previous Baileys credentials
+  // as a recoverable backup, but never let them suppress the new QR.
   // This avoids silently treating an old/stale login as an already-linked bot.
   let previousProfileBackup = '';
   if (hadSavedSession && fs.existsSync(savedSessionDir)) {
@@ -1994,7 +1993,7 @@ setInterval(async () => {
 // Start the WhatsApp bridge on every server boot. A saved LocalAuth profile
 // is restored when present; a genuinely new installation immediately enters
 // the QR state instead of waiting for the dashboard's CONNECT button.
-const whatsappProfileExistsAtBoot = fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'));
+const whatsappProfileExistsAtBoot = fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant-baileys'));
 if (process.env.NODE_ENV !== 'test') {
   setTimeout(() => {
     const bootReason = whatsappProfileExistsAtBoot ? 'saved-session-restore' : 'fresh-default-start';
@@ -2013,10 +2012,8 @@ server.listen(PORT, HOST, async () => {
   console.log('Dashboard: http://localhost:' + PORT);
   console.log('Data directory: ' + DATA_DIR);
   console.log('Gemini configured: ' + Boolean(process.env.GEMINI_API_KEY));
-  console.log('WhatsApp session folder: ' + AUTH_DIR);
-  const browser = await getBrowserRuntime();
-  addLog(browser.available ? 'success' : 'warning', browser.available ? 'Puppeteer Chrome browser detected.' : 'Puppeteer Chrome browser is not ready.', browser.available ? browser.path : browser.reason);
-  addLog(WA_COMPATIBILITY.ready ? 'success' : 'error', WA_COMPATIBILITY.ready ? 'WhatsApp Web compatibility patch verified.' : 'WhatsApp Web compatibility patch is NOT ready.', 'whatsapp-web.js ' + WA_COMPATIBILITY.version + (WA_COMPATIBILITY.error ? ' — ' + WA_COMPATIBILITY.error : ' — /login socket, painted QR, login-route sync events, store readiness gate and transient-frame retry checked.'));
+  console.log('WhatsApp session folder: ' + path.join(AUTH_DIR, 'session-mjk-assistant-baileys'));
+  addLog('success', 'Native WhatsApp WebSocket transport ready.', 'Baileys ' + WA_COMPATIBILITY.version + '; no Chromium/Puppeteer process will be launched.');
   addLog('success', 'MJK Assistant HTTP server started on port ' + PORT + '.');
 });
 
