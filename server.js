@@ -34,6 +34,7 @@ const QRCode = require('qrcode');
 const os = require('node:os');
 const { evaluateChatPolicy } = require('./src/policy/chat-policy');
 const { isEligibleInboundMessage, rememberMessageId } = require('./src/policy/message-guard');
+const { removeStaleChromiumProfileLocks } = require('./src/whatsapp/profile-locks');
 let puppeteer = null;
 try { puppeteer = require('puppeteer'); } catch (_) { /* Report a clear diagnostic when WhatsApp is requested. */ }
 
@@ -336,7 +337,7 @@ try {
 }
 
 const APP_NAME = 'MJK ASSISTANT';
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.3.2';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '.mjk-data'));
@@ -356,6 +357,7 @@ const WHATSAPP_START_TIMEOUT_MS = 120000;
 const WHATSAPP_INIT_TIMEOUT_MS = 90000;
 const WHATSAPP_READY_TIMEOUT_MS = 120000;
 const QR_REFRESH_WINDOW_MS = 60000;
+const PAIRING_CODE_REFRESH_WINDOW_MS = 60000;
 const MAX_AUTO_RECONNECT_ATTEMPTS = 5;
 const SERVER_STARTED_AT = Date.now();
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
@@ -496,14 +498,79 @@ function clearQrRefreshGuardTimer() {
   if (waQrRefreshGuardTimer) clearTimeout(waQrRefreshGuardTimer);
   waQrRefreshGuardTimer = null;
 }
+async function recoverWhatsAppLinkingCredential(client, reason) {
+  if (waCredentialRecoveryPromise) return waCredentialRecoveryPromise;
+  if (client !== waClient || !['qr', 'pairing_code'].includes(waStatus) || intentionalDisconnect) return false;
+
+  const cancelVersion = waRecoveryCancelVersion;
+  const pairingPhone = waStatus === 'pairing_code' ? waPairingPhone : '';
+  const pendingInit = waInitPromise;
+  const recovery = (async () => {
+    addLog('warning', 'WhatsApp linking credential refresh did not complete; restarting the browser safely.', reason || 'No additional details.');
+    await stopWhatsApp(false);
+    if (cancelVersion !== waRecoveryCancelVersion) return false;
+    intentionalDisconnect = false;
+
+    if (pendingInit) {
+      let timeoutId;
+      try {
+        await Promise.race([
+          pendingInit.catch(() => {}),
+          new Promise((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('The old WhatsApp initialization did not settle after browser cleanup. A second Chrome process was not started.')), 15000);
+          })
+        ]);
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
+    }
+    if (cancelVersion !== waRecoveryCancelVersion || intentionalDisconnect) return false;
+    if (waInitPromise) throw new Error('The previous WhatsApp initialization is still active; refusing to launch a second browser.');
+    await waCleanupPromise.catch(() => {});
+    if (cancelVersion !== waRecoveryCancelVersion || intentionalDisconnect) return false;
+    if (pairingPhone) waPairingPhone = pairingPhone;
+
+    const result = await startWhatsApp('linking-credential-refresh', pairingPhone);
+    addLog('info', 'WhatsApp browser restart for a fresh linking credential was started.');
+    return result;
+  })();
+
+  waCredentialRecoveryPromise = recovery;
+  try {
+    return await recovery;
+  } finally {
+    if (waCredentialRecoveryPromise === recovery) waCredentialRecoveryPromise = null;
+  }
+}
+
+function schedulePairingCodeExpiryGuard(client) {
+  if (waPairingCodeRefreshTimer) clearTimeout(waPairingCodeRefreshTimer);
+  waPairingCodeRefreshTimer = setTimeout(() => {
+    waPairingCodeRefreshTimer = null;
+    if (client !== waClient || waStatus !== 'pairing_code' || intentionalDisconnect) return;
+    if (waPairingCodeExpiresAt > Date.now()) {
+      schedulePairingCodeExpiryGuard(client);
+      return;
+    }
+    addLog('warning', 'WhatsApp did not provide a replacement phone-linking code before the previous code expired.');
+    clearPairingCode();
+    broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
+    recoverWhatsAppLinkingCredential(client, 'Phone-number pairing code refresh timed out.')
+      .catch(error => addLog('error', 'Phone-number pairing recovery failed: ' + error.message));
+  }, PAIRING_CODE_REFRESH_WINDOW_MS + 15000);
+  if (waPairingCodeRefreshTimer.unref) waPairingCodeRefreshTimer.unref();
+}
+
 function scheduleQrRefreshGuard(client) {
   clearQrRefreshGuardTimer();
   waQrRefreshGuardTimer = setTimeout(() => {
     waQrRefreshGuardTimer = null;
     if (client !== waClient || !waQrRefreshPending || waStatus !== 'qr') return;
     waQrRefreshPending = false;
-    addLog('warning', 'WhatsApp did not emit a replacement QR within 15 seconds of the refresh request.', 'The current browser was kept alive. Use Refresh QR Code again or reconnect if the page is unresponsive.');
+    addLog('warning', 'WhatsApp did not emit a replacement QR within 15 seconds of the refresh request.', 'The old credential will not be left on screen; restarting the browser while retaining the WhatsApp profile.');
     broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
+    recoverWhatsAppLinkingCredential(client, 'QR refresh event did not arrive within 15 seconds.')
+      .catch(error => addLog('error', 'QR refresh recovery failed: ' + error.message));
   }, 15000);
   if (waQrRefreshGuardTimer.unref) waQrRefreshGuardTimer.unref();
 }
@@ -541,8 +608,10 @@ function scheduleQrAutoRefresh(client) {
     catch (error) {
       clearQrRefreshGuardTimer();
       waQrRefreshPending = false;
-      addLog('warning', 'Automatic QR refresh request failed.', error.message);
+      addLog('warning', 'Automatic QR refresh request failed; starting safe browser recovery.', error.message);
       broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
+      recoverWhatsAppLinkingCredential(client, 'Automatic QR refresh request failed: ' + error.message)
+        .catch(recoveryError => addLog('error', 'Automatic QR refresh recovery failed: ' + recoveryError.message));
     }
   }, QR_REFRESH_WINDOW_MS);
   if (waQrRefreshTimer.unref) waQrRefreshTimer.unref();
@@ -578,11 +647,22 @@ function saveStateSoon() {
 function saveStateNow() {
   if (writeTimer) clearTimeout(writeTimer);
   writeTimer = null;
+  const temp = STATE_FILE + '.tmp';
   try {
-    const temp = STATE_FILE + '.tmp';
     fs.writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
     fs.renameSync(temp, STATE_FILE);
-  } catch (error) { console.error('[MJK] Final state save failed:', error.message); }
+    return true;
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }); } catch (_) {}
+    console.error('[MJK] Final state save failed:', error.message);
+    return false;
+  }
+}
+function persistStateNow() {
+  if (saveStateNow()) return true;
+  const error = new Error('The changes could not be written to persistent storage. They were not reported as saved.');
+  error.code = 'STATE_PERSISTENCE_FAILED';
+  throw error;
 }
 
 function constantTimeEqual(a, b) {
@@ -820,7 +900,10 @@ function getWhatsAppSnapshot() {
     qrExpired: Boolean(qrDataUrl && waQrExpiresAt && waQrExpiresAt <= Date.now()),
     qrRefreshPending: waQrRefreshPending,
     readyPending: ['authenticated', 'recovering'].includes(waStatus),
-    pairingCode: waPairingCode,
+    pairingCode: waPairingCode && (!waPairingCodeExpiresAt || waPairingCodeExpiresAt > Date.now()) ? waPairingCode : '',
+    pairingCodeIssuedAt: waPairingCodeIssuedAt,
+    pairingCodeExpiresAt: waPairingCodeExpiresAt,
+    pairingCodeExpired: Boolean(waPairingCode && waPairingCodeExpiresAt && waPairingCodeExpiresAt <= Date.now()),
     pairingPhone: waPairingPhone,
     account: waAccount,
     lastError: waLastError,
@@ -889,14 +972,23 @@ function validateSettings(input) {
   return updated;
 }
 app.patch('/api/settings', requireDashboard, (req, res) => {
+  const previousSettings = {
+    ...state.settings,
+    allowChats: state.settings.allowChats.slice(),
+    excludeChats: state.settings.excludeChats.slice()
+  };
   try {
     const changes = validateSettings(req.body || {});
     Object.assign(state.settings, changes);
-    saveStateSoon();
     addLog('settings', 'Dashboard settings updated.');
+    persistStateNow();
     broadcast('state', { settings: safeSettings(), whatsapp: getWhatsAppSnapshot() });
-    res.json({ ok: true, settings: safeSettings() });
-  } catch (error) { res.status(400).json({ ok: false, error: error.message }); }
+    res.json({ ok: true, settings: safeSettings(), persisted: true });
+  } catch (error) {
+    state.settings = previousSettings;
+    const status = error.code === 'STATE_PERSISTENCE_FAILED' ? 500 : 400;
+    res.status(status).json({ ok: false, persisted: false, error: error.message });
+  }
 });
 
 app.post('/api/settings/gemini-key',requireDashboard,rateLimit({windowMs:60000,max:4,keyPrefix:'gemini-key'}),(req,res)=>{
@@ -935,6 +1027,18 @@ let waStatus = 'disconnected';
 let qrDataUrl = '';
 let waPairingCode = '';
 let waPairingPhone = '';
+let waPairingCodeIssuedAt = 0;
+let waPairingCodeExpiresAt = 0;
+let waPairingCodeRefreshTimer = null;
+let waCredentialRecoveryPromise = null;
+let waRecoveryCancelVersion = 0;
+function clearPairingCode() {
+  waPairingCode = '';
+  waPairingCodeIssuedAt = 0;
+  waPairingCodeExpiresAt = 0;
+  if (waPairingCodeRefreshTimer) clearTimeout(waPairingCodeRefreshTimer);
+  waPairingCodeRefreshTimer = null;
+}
 let waAccount = '';
 let waLastError = '';
 let reconnectAttempts = 0;
@@ -1018,7 +1122,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
   if (reason === 'dashboard-connect') {
     reconnectAttempts = 0;
     waPairingPhone = '';
-    waPairingCode = '';
+    clearPairingCode();
   }
   if (requestedPairingPhone) waPairingPhone = requestedPairingPhone;
   const pairingPhoneNumber = waPairingPhone;
@@ -1046,6 +1150,13 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       const browser = await getBrowserRuntime();
       if (!browser.available) throw new Error(browser.reason);
 
+      const sessionProfileDir = path.join(AUTH_DIR, 'session-mjk-assistant');
+      fs.mkdirSync(sessionProfileDir, { recursive: true, mode: 0o700 });
+      const staleProfileLocks = removeStaleChromiumProfileLocks(sessionProfileDir);
+      if (staleProfileLocks.length) {
+        addLog('warning', 'Removed stale Chromium profile lock markers before WhatsApp startup.', staleProfileLocks.join(', '));
+      }
+
       qrDataUrl = '';
       waAccount = '';
       setWhatsAppStatus('starting');
@@ -1069,7 +1180,8 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
             '--disable-renderer-backgrounding', '--renderer-process-limit=1'
           ],
           timeout: 60000,
-          protocolTimeout: 120000
+          protocolTimeout: 120000,
+          dumpio: true
         },
         // There is one controlled browser on this service. Disabling takeover
         // also avoids a legacy WAWebSocketModel call on WhatsApp's /login route.
@@ -1107,7 +1219,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
             color: { dark: '#07111e', light: '#ffffff' }
           });
           if (waClient !== client) return;
-          waPairingCode = '';
+          clearPairingCode();
           clearWhatsAppReadyTimer();
           clearQrRefreshTimer();
           clearQrRefreshGuardTimer();
@@ -1128,8 +1240,12 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       });
       client.on('code', code => {
         if (waClient !== client) return;
+        if (waPairingCodeRefreshTimer) clearTimeout(waPairingCodeRefreshTimer);
         waPairingCode = String(code || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
         if (!waPairingCode) return;
+        waPairingCodeIssuedAt = Date.now();
+        waPairingCodeExpiresAt = waPairingCodeIssuedAt + PAIRING_CODE_REFRESH_WINDOW_MS;
+        schedulePairingCodeExpiryGuard(client);
         clearQrState();
         clearWhatsAppReadyTimer();
         clearWhatsAppStartupTimer();
@@ -1140,7 +1256,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         if (waClient !== client) return;
         clearWhatsAppStartupTimer();
         clearQrState();
-        waPairingCode = '';
+        clearPairingCode();
         setWhatsAppStatus('authenticated');
         addLog('success', 'WhatsApp authentication succeeded. Waiting for the client to become ready.');
         scheduleReadyWatchdog(client);
@@ -1151,7 +1267,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         clearWhatsAppReadyTimer();
         clearQrState();
         reconnectAttempts = 0;
-        waPairingCode = '';
+        clearPairingCode();
         waPairingPhone = '';
         try { waAccount = client.info && client.info.wid ? client.info.wid.user : ''; } catch (_) { waAccount = ''; }
         setWhatsAppStatus('connected');
@@ -1162,7 +1278,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         clearWhatsAppStartupTimer();
         clearWhatsAppReadyTimer();
         clearQrState();
-        waPairingCode = '';
+        clearPairingCode();
         setWhatsAppStatus('auth_failure', message || 'WhatsApp authentication failed. Scan a fresh QR code.');
         addLog('error', 'WhatsApp authentication failure.', String(message || 'No additional details').slice(0, 300));
       });
@@ -1174,7 +1290,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         clearWhatsAppStartupTimer();
         clearWhatsAppReadyTimer();
         clearQrState();
-        waPairingCode = '';
+        clearPairingCode();
         const why = String(reasonText || 'unknown reason');
         addLog('warning', 'WhatsApp disconnected.', why);
         if (/^LOGOUT$/i.test(why.trim())) {
@@ -1255,7 +1371,7 @@ async function stopWhatsApp(logout = true) {
   clearWhatsAppStartupTimer();
   clearWhatsAppReadyTimer();
   clearQrState();
-  waPairingCode = '';
+  clearPairingCode();
   waPairingPhone = '';
   const current = waClient;
   waClient = null;
@@ -1281,12 +1397,19 @@ app.post('/api/whatsapp/refresh-qr', requireDashboard, async (req, res) => {
   } catch (error) {
     clearQrRefreshGuardTimer();
     waQrRefreshPending = false;
-    addLog('error', 'Manual QR refresh failed.', error.stack || error.message);
-    res.status(500).json({ ok: false, error: 'Could not refresh this QR: ' + error.message });
+    addLog('warning', 'Manual QR refresh request failed; trying a safe browser restart.', error.stack || error.message);
+    try {
+      await recoverWhatsAppLinkingCredential(waClient, 'Manual QR refresh failed: ' + error.message);
+      res.status(202).json({ ok: true, restarting: true, whatsapp: getWhatsAppSnapshot() });
+    } catch (recoveryError) {
+      addLog('error', 'Manual QR refresh recovery failed.', recoveryError.stack || recoveryError.message);
+      res.status(500).json({ ok: false, error: 'QR refresh failed and safe recovery could not start: ' + recoveryError.message });
+    }
   }
 });
 
 async function startFreshWhatsAppQr() {
+  waRecoveryCancelVersion += 1;
   // An explicit dashboard CONNECT is a relink request when the old client is
   // stuck restoring or has a saved LocalAuth profile but is not READY.
   const pendingInit = waInitPromise;
@@ -1324,7 +1447,7 @@ async function startFreshWhatsAppQr() {
   }
 
   waClient = null;
-  waPairingCode = '';
+  clearPairingCode();
   waPairingPhone = '';
   intentionalDisconnect = false;
   clearReconnectTimer();
@@ -1349,27 +1472,28 @@ app.post('/api/whatsapp/pair-code',requireDashboard,rateLimit({windowMs:60000,ma
   if (phoneNumber.length < 7 || phoneNumber.length > 15) {
     return res.status(400).json({ ok: false, error: 'Enter your full WhatsApp number with international country code, digits only. Example: 26377XXXXXXX.' });
   }
+  waRecoveryCancelVersion += 1;
   try {
     // Let a just-generated QR finish initialize() before deliberately switching
     // methods. Then close its single browser and release LocalAuth's lock before
     // starting phone pairing. Never run two WhatsApp browsers in parallel.
-    if (waInitPromise && waStatus === 'qr') {
+    if (waInitPromise && ['qr', 'pairing_code'].includes(waStatus)) {
       await Promise.race([
         waInitPromise.catch(() => {}),
         new Promise(resolve => setTimeout(resolve, 15000))
       ]);
     }
-    if (waInitPromise || ['starting', 'reconnecting', 'pairing_code', 'authenticated', 'recovering'].includes(waStatus)) {
+    if (waInitPromise || ['starting', 'reconnecting', 'authenticated', 'recovering'].includes(waStatus)) {
       return res.status(409).json({ ok: false, error: 'WhatsApp is still starting or finishing another linking attempt. Wait for it to finish before requesting a phone pairing code.' });
     }
-    if (waStatus === 'qr' && waClient) {
+    if (['qr', 'pairing_code'].includes(waStatus) && waClient) {
       addLog('info', 'Switching from QR linking to phone-number pairing.', 'The active QR browser will be closed cleanly before a new pairing session starts.');
       await stopWhatsApp(false);
     } else if (waClient) {
       await stopWhatsApp(false);
     }
     waPairingPhone = phoneNumber;
-    waPairingCode = '';
+    clearPairingCode();
     addLog('info', 'Dashboard requested WhatsApp phone-number pairing.', 'Number ending in ' + phoneNumber.slice(-4) + '.');
     startWhatsApp('dashboard-pair-code', phoneNumber).catch(error => {
       console.error('[MJK] Background WhatsApp pairing-code startup failed:', error.message);
@@ -1381,6 +1505,7 @@ app.post('/api/whatsapp/pair-code',requireDashboard,rateLimit({windowMs:60000,ma
   }
 });
 app.post('/api/whatsapp/disconnect', requireDashboard, async (req, res) => {
+  waRecoveryCancelVersion += 1;
   await stopWhatsApp(true);
   res.json({ ok: true, whatsapp: getWhatsAppSnapshot() });
 });
@@ -1563,14 +1688,6 @@ function extractGeminiText(response){
  }
  return String(output||'').trim();
 }
-function extractGeminiText(response){
- let output=response&&response.text;
- if(typeof output==='function')output=output.call(response);
- if(!output&&response&&Array.isArray(response.candidates)){
-  output=response.candidates.flatMap(candidate=>candidate&&candidate.content&&Array.isArray(candidate.content.parts)?candidate.content.parts:[]).map(part=>part&&part.text||'').filter(Boolean).join(' ');
- }
- return String(output||'').trim();
-}
 async function generateGeminiContentWithFallback(ai,prompt){
  const models=Array.from(new Set([GEMINI_MODEL,GEMINI_FALLBACK_MODEL].filter(Boolean)));let lastError=null;
  for(let i=0;i<models.length;i++){const model=models[i];for(let attempt=0;attempt<3;attempt++){
@@ -1663,18 +1780,29 @@ function saveKnowledge(question, answer, source = 'owner') {
   return entry;
 }
 app.post('/api/teach', requireDashboard, (req, res) => {
+  const previousKnowledge = state.knowledge.slice();
   try {
     const entry = saveKnowledge(req.body && req.body.question, req.body && req.body.answer, 'dashboard-owner');
-    res.json({ ok: true, entry: { id: entry.id, question: entry.question, answer: entry.answer, createdAt: entry.createdAt } });
-  } catch (error) { res.status(400).json({ ok: false, error: error.message }); }
+    persistStateNow();
+    res.json({ ok: true, persisted: true, entry: { id: entry.id, question: entry.question, answer: entry.answer, createdAt: entry.createdAt } });
+  } catch (error) {
+    state.knowledge = previousKnowledge;
+    const status = error.code === 'STATE_PERSISTENCE_FAILED' ? 500 : 400;
+    res.status(status).json({ ok: false, persisted: false, error: error.message });
+  }
 });
 app.delete('/api/teach/:id', requireDashboard, (req, res) => {
-  const before = state.knowledge.length;
+  const previousKnowledge = state.knowledge.slice();
   state.knowledge = state.knowledge.filter(item => item.id !== req.params.id);
-  if (before === state.knowledge.length) return res.status(404).json({ ok: false, error: 'Teaching entry not found.' });
-  saveStateSoon();
+  if (previousKnowledge.length === state.knowledge.length) return res.status(404).json({ ok: false, error: 'Teaching entry not found.' });
   addLog('warning', 'A teaching entry was deleted from the knowledge base.');
-  res.json({ ok: true });
+  try {
+    persistStateNow();
+    res.json({ ok: true, persisted: true });
+  } catch (error) {
+    state.knowledge = previousKnowledge;
+    res.status(500).json({ ok: false, persisted: false, error: error.message });
+  }
 });
 
 function spamIsCoolingDown(chatId) {
@@ -1905,8 +2033,16 @@ app.post('/api/chats/control', requireDashboard, (req, res) => {
   const id = trimText(req.body && req.body.id, 180);
   const action = String(req.body && req.body.action || '');
   if (!id || id.length > 180 || !/@(c\.us|g\.us|lid)$/.test(id)) return res.status(400).json({ ok: false, error: 'Invalid chat ID.' });
+
+  const previousSettings = {
+    ...state.settings,
+    allowChats: state.settings.allowChats.slice(),
+    excludeChats: state.settings.excludeChats.slice()
+  };
+  const previousProfile = state.chatProfiles[id] ? { ...state.chatProfiles[id] } : null;
   const allow = state.settings.allowChats;
   const exclude = state.settings.excludeChats;
+
   if (action === 'allow') {
     state.settings.allowChats = Array.from(new Set(allow.concat(id))).slice(-MAX_CONTACTS);
     state.settings.excludeChats = exclude.filter(item => item !== id);
@@ -1919,15 +2055,30 @@ app.post('/api/chats/control', requireDashboard, (req, res) => {
     const profile = getProfile(id, '', '', id.endsWith('@g.us'));
     profile.paused = action === 'pause';
   } else return res.status(400).json({ ok: false, error: 'Unknown control action.' });
-  saveStateSoon();
+
   addLog('settings', 'Chat control changed: ' + action + ' for ' + id);
-  res.json({ ok: true, settings: safeSettings() });
+  try {
+    persistStateNow();
+    res.json({ ok: true, settings: safeSettings(), persisted: true });
+  } catch (error) {
+    state.settings = previousSettings;
+    if (previousProfile) state.chatProfiles[id] = previousProfile;
+    else delete state.chatProfiles[id];
+    res.status(500).json({ ok: false, persisted: false, error: error.message });
+  }
 });
+
 app.post('/api/chats/clear-allowlist', requireDashboard, (req, res) => {
+  const previousAllowList = state.settings.allowChats.slice();
   state.settings.allowChats = [];
-  saveStateSoon();
   addLog('settings', 'Chat allow-list cleared; all non-excluded eligible chats can receive replies.');
-  res.json({ ok: true });
+  try {
+    persistStateNow();
+    res.json({ ok: true, persisted: true });
+  } catch (error) {
+    state.settings.allowChats = previousAllowList;
+    res.status(500).json({ ok: false, persisted: false, error: error.message });
+  }
 });
 app.get('/api/chat/:id', requireDashboard, (req, res) => {
   const id = req.params.id;
@@ -2242,7 +2393,7 @@ function renderDashboard(){var wa=overview?overview.whatsapp:{};var metrics=over
 $('content').innerHTML='<div class="grid stats-grid">'+statCard('Total messages',metrics.totalMessages||0,'Inbound messages received')+statCard('Replies sent',metrics.totalReplies||0,'AI and operator replies')+statCard('Active chats',metrics.activeChats||0,'Contacts active in 30 days')+statCard('System uptime',duration(overview?overview.uptimeSeconds:0),'Current server process')+'</div>'+
 '<div class="panel hero '+(connected?'connected-glow':'')+'"><div class="hero-copy"><div class="eyebrow">PERSONAL AI / WHATSAPP BRIDGE</div><h2>Quiet control.<br><span>Sharp intelligence.</span></h2><p>MJK Assistant runs as a private AI sidekick, keeps conversation context, learns facts you teach it, and hands a chat back to you when a human is needed.</p><div class="pill-row"><span class="tag '+(connected?'green':'red')+'">'+esc(status)+'</span><span class="tag '+(settings.botEnabled?'green':'red')+'">'+(settings.botEnabled?'BOT ACTIVE':'BOT PAUSED')+'</span><span class="tag">GEMINI '+(settings.geminiConfigured?'READY':'NOT SET')+'</span></div><div class="hero-actions"><button class="btn '+(connected?'green':'')+'" id="heroConnect" '+(waBusy?'disabled':'')+'> '+(connected?'WHATSAPP CONNECTED':'CONNECT NUMBER')+'</button><button class="btn red" id="heroDisconnect" '+(connected?'':'disabled')+'>DISCONNECT</button><button class="btn ghost" id="heroBot" '+(botToggleBusy?'disabled':'')+'>'+(botToggleBusy?'SAVING…':(settings.botEnabled?'PAUSE BOT':'RESUME BOT'))+'</button></div></div><div class="hero-orbit"><div class="orbit-aura"></div><div class="orbit-track orbit-track-one"><span class="orbit-label">MEMORY CORE</span></div><div class="orbit-track orbit-track-two"><span class="orbit-label">'+(connected?'LIVE WHATSAPP LINK':'SECURE LINK READY')+'</span></div><div class="orbit-track orbit-track-three"><span class="orbit-label">KNOWLEDGE SYNC</span></div><div class="globe"><canvas id="globeCanvas"></canvas></div></div></div>'+
 '<div class="section-head"><div class="section-title">Connection status</div><div class="section-note">Messaging runs independently while the hosting instance is awake.</div></div>'+
-'<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">WhatsApp bridge</div><span class="tag '+(connected?'green':(status==='STARTING'||status==='RECONNECTING'||status==='PAIRING CODE'||status==='FINALISING SYNC'||status==='RECOVERING'||status==='QR'?'blue':'red'))+'">'+esc(status)+'</span></div><div class="connection-body"><div class="connection-emblem '+(connected?'online':'')+'">◉</div><div style="flex:1;min-width:170px"><div style="font-size:15px;font-weight:850">'+(connected?'Account linked':(status==='STARTING'?'Starting browser…':(status==='RECONNECTING'?'Restoring connection…':(status==='FINALISING SYNC'?'Authentication complete · finishing setup…':(status==='RECOVERING'?'Repairing WhatsApp message listeners…':(status==='ERROR'||status==='AUTH FAILURE'?'Connection needs attention':'Waiting for connection'))))))+'</div><div class="small muted" style="margin-top:5px">'+(connected?'Account ending in '+esc(wa.account||'linked'):(wa.pairingCode?'Enter the displayed code in WhatsApp → Linked devices → Link with phone number instead.':'Use the QR method or enter your phone number below for a pairing code.'))+'</div><div class="small muted" style="margin-top:8px">Session profile: '+(wa.sessionSaved?'saved login found — restoring/available':'no saved login found')+'</div></div></div>'+(wa.lastError?'<div class="connection-error"><b>Last connection error</b><br>'+esc(wa.lastError)+'</div>':'')+'<div class="divider"></div><div class="connection-note">Your WhatsApp session is stored in the server data directory. A free Render instance can lose local files when it restarts or spins down.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Device linking</div><span class="tag">WHATSAPP WEB</span></div><div class="qr-wrap">'+(wa.pairingCode?'<div style="padding:14px 10px;border:1px solid rgba(40,167,255,.32);border-radius:14px;background:rgba(16,58,91,.24);text-align:center;margin-bottom:12px"><div class="small muted">YOUR WHATSAPP LINKING CODE</div><div style="font-size:28px;font-weight:950;letter-spacing:.16em;margin:8px 0;color:#70caff">'+esc(wa.pairingCode)+'</div><div class="small muted">Enter this code in WhatsApp → Linked devices → Link with phone number instead.</div></div>':qr)+'<div id="qrTimer" class="small muted">QR is refreshed within 60 seconds if WhatsApp has not already rotated it.</div><div id="qrExpiredNotice" class="small muted hidden">This QR refresh window has ended. A fresh code is being requested.</div><div class="small muted">QR method: WhatsApp → Linked devices → Link a device. Scan the latest code. WhatsApp controls its token expiry; MJK requests a fresh code after 60 seconds without restarting Chrome.</div><button class="btn full" id="qrConnect" '+(waBusy?'disabled':'')+'>'+(connected?'CONNECTED':(status==='QR'?'SCAN CURRENT QR CODE':(status==='PAIRING CODE'?'PAIRING CODE ACTIVE':(status==='FINALISING SYNC'?'FINISHING SETUP…':(status==='RECOVERING'?'RECOVERING…':(status==='STARTING'?'STARTING…':(status==='RECONNECTING'?'RECONNECTING…':(status==='ERROR'||status==='AUTH FAILURE'||status==='DISCONNECTED'?'RECONNECT WHATSAPP':'GENERATE QR CODE'))))))))+'</button><button class="btn full ghost '+(status==='QR'?'':'hidden')+'" id="qrRefresh" type="button" '+(wa.qrRefreshPending?'disabled':'')+'>'+(wa.qrRefreshPending?'REQUESTING FRESH QR…':'REFRESH QR CODE')+'</button><div class="divider"></div><div class="field"><label for="pairPhone">Pair using your phone number</label><input id="pairPhone" type="tel" inputmode="numeric" autocomplete="tel" '+(canSwitchToPairing?'':'disabled')+' placeholder="'+esc(DEFAULT_COUNTRY_CODE)+'7XXXXXXXX" value="'+esc(wa.pairingPhone||'')+'"><div class="small muted">Use the full international number, including country code. No plus sign is needed. The first code is requested as soon as the WhatsApp page is ready.</div></div><button class="btn full ghost" id="pairConnect" '+(canSwitchToPairing?'':'disabled')+'>'+(status==='QR'?'SWITCH TO PHONE PAIRING':'GET PHONE PAIRING CODE')+'</button></div></div></div>'+
+'<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">WhatsApp bridge</div><span class="tag '+(connected?'green':(status==='STARTING'||status==='RECONNECTING'||status==='PAIRING CODE'||status==='FINALISING SYNC'||status==='RECOVERING'||status==='QR'?'blue':'red'))+'">'+esc(status)+'</span></div><div class="connection-body"><div class="connection-emblem '+(connected?'online':'')+'">◉</div><div style="flex:1;min-width:170px"><div style="font-size:15px;font-weight:850">'+(connected?'Account linked':(status==='STARTING'?'Starting browser…':(status==='RECONNECTING'?'Restoring connection…':(status==='FINALISING SYNC'?'Authentication complete · finishing setup…':(status==='RECOVERING'?'Repairing WhatsApp message listeners…':(status==='ERROR'||status==='AUTH FAILURE'?'Connection needs attention':'Waiting for connection'))))))+'</div><div class="small muted" style="margin-top:5px">'+(connected?'Account ending in '+esc(wa.account||'linked'):(wa.pairingCode?'Enter the displayed code in WhatsApp → Linked devices → Link with phone number instead.':'Use the QR method or enter your phone number below for a pairing code.'))+'</div><div class="small muted" style="margin-top:8px">Session profile: '+(wa.sessionSaved?'saved login found — restoring/available':'no saved login found')+'</div></div></div>'+(wa.lastError?'<div class="connection-error"><b>Last connection error</b><br>'+esc(wa.lastError)+'</div>':'')+'<div class="divider"></div><div class="connection-note">Your WhatsApp session is stored on the Railway data volume at DATA_DIR. It survives normal app restarts while that volume remains attached; WhatsApp Web and network availability are still required.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Device linking</div><span class="tag">WHATSAPP WEB</span></div><div class="qr-wrap">'+(wa.pairingCode?'<div style="padding:14px 10px;border:1px solid rgba(40,167,255,.32);border-radius:14px;background:rgba(16,58,91,.24);text-align:center;margin-bottom:12px"><div class="small muted">YOUR WHATSAPP LINKING CODE</div><div style="font-size:28px;font-weight:950;letter-spacing:.16em;margin:8px 0;color:#70caff">'+esc(wa.pairingCode)+'</div><div class="small muted">Enter this code in WhatsApp → Linked devices → Link with phone number instead.</div></div>':qr)+'<div id="qrTimer" class="small muted">QR is refreshed within 60 seconds if WhatsApp has not already rotated it.</div><div id="qrExpiredNotice" class="small muted hidden">This QR refresh window has ended. A fresh code is being requested.</div><div class="small muted">QR method: WhatsApp → Linked devices → Link a device. Scan the latest code. WhatsApp controls its token expiry; MJK requests a fresh code after 60 seconds without restarting Chrome.</div><button class="btn full" id="qrConnect" '+(waBusy?'disabled':'')+'>'+(connected?'CONNECTED':(status==='QR'?'SCAN CURRENT QR CODE':(status==='PAIRING CODE'?'PAIRING CODE ACTIVE':(status==='FINALISING SYNC'?'FINISHING SETUP…':(status==='RECOVERING'?'RECOVERING…':(status==='STARTING'?'STARTING…':(status==='RECONNECTING'?'RECONNECTING…':(status==='ERROR'||status==='AUTH FAILURE'||status==='DISCONNECTED'?'RECONNECT WHATSAPP':'GENERATE QR CODE'))))))))+'</button><button class="btn full ghost '+(status==='QR'?'':'hidden')+'" id="qrRefresh" type="button" '+(wa.qrRefreshPending?'disabled':'')+'>'+(wa.qrRefreshPending?'REQUESTING FRESH QR…':'REFRESH QR CODE')+'</button><div class="divider"></div><div class="field"><label for="pairPhone">Pair using your phone number</label><input id="pairPhone" type="tel" inputmode="numeric" autocomplete="tel" '+(canSwitchToPairing?'':'disabled')+' placeholder="'+esc(DEFAULT_COUNTRY_CODE)+'7XXXXXXXX" value="'+esc(wa.pairingPhone||'')+'"><div class="small muted">Use the full international number, including country code. No plus sign is needed. The first code is requested as soon as the WhatsApp page is ready.</div></div><button class="btn full ghost" id="pairConnect" '+(canSwitchToPairing?'':'disabled')+'>'+(status==='QR'?'SWITCH TO PHONE PAIRING':'GET PHONE PAIRING CODE')+'</button></div></div></div>'+
 '<div class="section-head"><div class="section-title">Recent contacts</div><button class="btn ghost" id="goChats">OPEN LIVE CHATS</button></div><div class="panel panel-pad"><div id="recentChats" class="chat-list">'+recentChatsHtml()+'</div></div>';
 $('heroConnect').addEventListener('click',connectWhatsApp);$('qrConnect').addEventListener('click',connectWhatsApp);$('pairConnect').addEventListener('click',connectWhatsAppWithCode);if($('qrRefresh'))$('qrRefresh').addEventListener('click',refreshWhatsAppQr);$('heroDisconnect').addEventListener('click',disconnectWhatsApp);$('heroBot').addEventListener('click',toggleBot);$('goChats').addEventListener('click',function(){setPage('chats')});startQrCountdown(wa&&wa.qrExpiresAt,Boolean(wa&&wa.qr));drawGlobe(connected);}
 function initAmbient(){var canvas=$('ambient');if(!canvas||canvas.getAttribute('data-ready')==='1')return;canvas.setAttribute('data-ready','1');var ctx=canvas.getContext('2d'),w=0,h=0,dpr=1,particles=[];function resize(){w=window.innerWidth;h=window.innerHeight;dpr=Math.min(window.devicePixelRatio||1,1.35);canvas.width=Math.floor(w*dpr);canvas.height=Math.floor(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);var count=w<700?28:55;particles=[];for(var i=0;i<count;i++)particles.push({x:Math.random()*w,y:Math.random()*h,vx:(Math.random()-.5)*.22,vy:(Math.random()-.5)*.22,r:.5+Math.random()*1.2})}function frame(){ctx.clearRect(0,0,w,h);var speed=ambientConnected?1.8:0.75;for(var i=0;i<particles.length;i++){var p=particles[i];p.x+=p.vx*speed;p.y+=p.vy*speed;if(p.x<0)p.x=w;if(p.x>w)p.x=0;if(p.y<0)p.y=h;if(p.y>h)p.y=0;ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,Math.PI*2);ctx.fillStyle=ambientConnected?'rgba(66,220,155,.56)':'rgba(68,149,205,.42)';ctx.fill();for(var j=i+1;j<particles.length;j++){var q=particles[j],dx=p.x-q.x,dy=p.y-q.y,dist=dx*dx+dy*dy;if(dist<10500){ctx.beginPath();ctx.moveTo(p.x,p.y);ctx.lineTo(q.x,q.y);ctx.strokeStyle=ambientConnected?'rgba(66,220,155,'+(0.11*(1-dist/10500))+')':'rgba(40,167,255,'+(0.085*(1-dist/10500))+')';ctx.lineWidth=.6;ctx.stroke()}}}ambientFrame=requestAnimationFrame(frame)}resize();window.addEventListener('resize',resize,{passive:true});frame()}
@@ -2306,7 +2457,7 @@ async function saveLesson(){var q=$('teachQuestion').value.trim(),a=$('teachAnsw
 async function renderControls(renderId){await loadChats();if(renderId!==pageRenderSequence)return;var allow=overview&&overview.settings?overview.settings.allowChats:[];var exclude=overview&&overview.settings?overview.settings.excludeChats:[];$('content').innerHTML='<div class="panel panel-pad"><div class="panel-head"><div><div class="panel-title">Choose where the assistant can reply</div><div class="small muted" style="margin-top:4px">Excluded chats always override the allow-list. Groups remain disabled unless you switch them on in Settings.</div></div><button class="btn ghost" id="clearAllow">CLEAR ALLOW-LIST</button></div><div class="notice">When the allow-list is empty, the assistant can reply to eligible direct chats that message first, except excluded or paused chats. Once you select one or more allowed chats, only those selected chats are eligible.</div><div class="field"><input id="controlSearch" placeholder="Filter contacts by name or number"></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Contact</th><th>Type</th><th>Allow</th><th>Exclude</th><th>Pause</th></tr></thead><tbody id="controlRows"></tbody></table></div><div class="small muted" style="margin-top:12px">Contacts appear after the WhatsApp account has a chat with them. This dashboard does not scrape phone contacts.</div></div>';
 function buildRows(){var query=($('controlSearch').value||'').toLowerCase();var list=chatList.filter(function(c){return (c.name+' '+c.phone+' '+c.id).toLowerCase().includes(query)});$('controlRows').innerHTML=list.map(function(c){return '<tr><td><b>'+esc(c.name)+'</b><div class="small muted mono">'+esc(c.phone||c.id)+'</div></td><td>'+ (c.isGroup?'GROUP':'DIRECT')+'</td><td><input type="checkbox" data-access="allow" data-id="'+esc(c.id)+'" '+(allow.indexOf(c.id)>=0?'checked':'')+'></td><td><input type="checkbox" data-access="exclude" data-id="'+esc(c.id)+'" '+(exclude.indexOf(c.id)>=0?'checked':'')+'></td><td><input type="checkbox" data-access="pause" data-id="'+esc(c.id)+'" '+(c.paused?'checked':'')+'></td></tr>'}).join('')||'<tr><td colspan="5">No chats available.</td></tr>';$('controlRows').querySelectorAll('input').forEach(function(input){input.addEventListener('change',async function(){var id=input.getAttribute('data-id'),type=input.getAttribute('data-access'),action;if(type==='allow')action=input.checked?'allow':'disallow';if(type==='exclude')action=input.checked?'exclude':'unexclude';if(type==='pause')action=input.checked?'pause':'resume';try{await api('/api/chats/control',{method:'POST',body:JSON.stringify({id:id,action:action})});await refreshOverview();await renderControls();toast('Chat controls updated.')}catch(error){toast(error.message)}})})}
 buildRows();$('controlSearch').addEventListener('input',buildRows);$('clearAllow').addEventListener('click',async function(){try{await api('/api/chats/clear-allowlist',{method:'POST',body:'{}'});await refreshOverview();renderControls();toast('Allow-list cleared.')}catch(error){toast(error.message)}})}
-function renderSettings(){var s=overview&&overview.settings||{};$('content').innerHTML='<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Bot behaviour</div><span class="tag blue">LIVE CONFIGURATION</span></div><div class="toggle-row"><div><div class="toggle-label">Global bot switch</div><div class="toggle-help">Pause or resume automated replies without logging out.</div></div><label class="switch"><input type="checkbox" id="settingBot" '+(s.botEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Reply in groups</div><div class="toggle-help">Off by default. Enable only in groups where members expect an automated assistant.</div></div><label class="switch"><input type="checkbox" id="settingGroups" '+(s.replyInGroups?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Daily owner report</div><div class="toggle-help">Send a daily summary to the configured owner number.</div></div><label class="switch"><input type="checkbox" id="settingDigest" '+(s.dailyDigestEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Browser notifications</div><div class="toggle-help">New-message notification and optional sound while dashboard is open.</div></div><label class="switch"><input type="checkbox" id="settingNotifications" '+(s.notificationsEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="field"><label>Owner WhatsApp number (international format)</label><input id="ownerNumber" value="'+esc(s.ownerNumber||'')+'" placeholder="2637XXXXXXXX" inputmode="numeric"><div class="small muted">Only this number can use BOT ON/OFF and WhatsApp TEACH commands. Include country code, without a plus sign if possible.</div></div><div class="form-grid"><div class="field"><label>Reply speed</label><select id="replySpeed"><option value="standard" '+(s.replySpeed==='standard'?'selected':'')+'>Standard · steady</option><option value="fast" '+(s.replySpeed==='fast'?'selected':'')+'>Fast · reduced delay</option><option value="ultra" '+(s.replySpeed==='ultra'?'selected':'')+'>Ultra · shortest delay</option></select></div><div class="field"><label>Daily report hour (Harare)</label><select id="digestHour">'+Array.from({length:24},function(_,i){return '<option value="'+i+'" '+(Number(s.dailyDigestHour)===i?'selected':'')+'>'+String(i).padStart(2,'0')+':00</option>'}).join('')+'</select></div></div><button class="btn full" id="saveSettings">SAVE SETTINGS</button><div class="divider"></div><div class="notice warn">Speed controls only set a small operational response delay. They are not anti-ban protection and do not authorize mass or unsolicited messaging.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Gemini AI connection</div><span class="tag '+(s.geminiConfigured?'green':'red')+'">'+(s.geminiConfigured?'CONFIGURED':'MISSING KEY')+'</span></div><div class="small muted" style="line-height:1.6">Primary model: <b class="mono">'+esc(GEMINI_MODEL)+'</b><br>Fallback model: <b class="mono">'+esc(GEMINI_FALLBACK_MODEL)+'</b>. The API key is never returned to the browser.</div><div class="field"><label>Paste Gemini API key</label><input id="geminiKey" type="password" autocomplete="new-password" placeholder="Paste key here — never share it with anyone"></div><button class="btn full" id="saveGemini">SAVE GEMINI KEY</button><button class="btn ghost full" id="testGemini" style="margin-top:9px">TEST GEMINI CONNECTION</button><div class="small muted" id="geminiTestResult" role="status" aria-live="polite" style="margin-top:9px">Connection test has not been run.</div><div class="notice" style="margin-top:13px">Local mode: saves to the project .env file. Hosted mode: add GEMINI_API_KEY in the deployment Secrets/Environment panel as well so redeploys do not lose it.</div><div class="divider"></div><div class="panel-head"><div class="panel-title">Notifications</div></div><button class="btn ghost full" id="enableAlerts">ENABLE SOUND + BROWSER ALERTS</button><div class="small muted" style="margin-top:8px">Browser sound needs a user gesture. The server-side WhatsApp bot keeps operating even when the dashboard is closed.</div><div class="divider"></div><div class="metric-line"><span>Memory window</span><strong>Last 20 messages / chat</strong></div><div class="metric-line"><span>Reply variation memory</span><strong>Last 10 replies / chat</strong></div><div class="metric-line"><span>Model</span><strong>Gemini 3.8 Flash</strong></div></div></div>';
+function renderSettings(){var s=overview&&overview.settings||{};$('content').innerHTML='<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Bot behaviour</div><span class="tag blue">LIVE CONFIGURATION</span></div><div class="toggle-row"><div><div class="toggle-label">Global bot switch</div><div class="toggle-help">Pause or resume automated replies without logging out.</div></div><label class="switch"><input type="checkbox" id="settingBot" '+(s.botEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Reply in groups</div><div class="toggle-help">Off by default. Enable only in groups where members expect an automated assistant.</div></div><label class="switch"><input type="checkbox" id="settingGroups" '+(s.replyInGroups?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Daily owner report</div><div class="toggle-help">Send a daily summary to the configured owner number.</div></div><label class="switch"><input type="checkbox" id="settingDigest" '+(s.dailyDigestEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Browser notifications</div><div class="toggle-help">New-message notification and optional sound while dashboard is open.</div></div><label class="switch"><input type="checkbox" id="settingNotifications" '+(s.notificationsEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="field"><label>Owner WhatsApp number (international format)</label><input id="ownerNumber" value="'+esc(s.ownerNumber||'')+'" placeholder="2637XXXXXXXX" inputmode="numeric"><div class="small muted">Only this number can use BOT ON/OFF and WhatsApp TEACH commands. Include country code, without a plus sign if possible.</div></div><div class="form-grid"><div class="field"><label>Reply speed</label><select id="replySpeed"><option value="standard" '+(s.replySpeed==='standard'?'selected':'')+'>Standard · steady</option><option value="fast" '+(s.replySpeed==='fast'?'selected':'')+'>Fast · reduced delay</option><option value="ultra" '+(s.replySpeed==='ultra'?'selected':'')+'>Ultra · shortest delay</option></select></div><div class="field"><label>Daily report hour (Harare)</label><select id="digestHour">'+Array.from({length:24},function(_,i){return '<option value="'+i+'" '+(Number(s.dailyDigestHour)===i?'selected':'')+'>'+String(i).padStart(2,'0')+':00</option>'}).join('')+'</select></div></div><button class="btn full" id="saveSettings">SAVE SETTINGS</button><div class="divider"></div><div class="notice warn">Speed controls only set a small operational response delay. They are not anti-ban protection and do not authorize mass or unsolicited messaging.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Gemini AI connection</div><span class="tag '+(s.geminiConfigured?'green':'red')+'">'+(s.geminiConfigured?'CONFIGURED':'MISSING KEY')+'</span></div><div class="small muted" style="line-height:1.6">Primary model: <b class="mono">'+esc(GEMINI_MODEL)+'</b><br>Fallback model: <b class="mono">'+esc(GEMINI_FALLBACK_MODEL)+'</b>. The API key is never returned to the browser.</div><div class="field"><label>Paste Gemini API key</label><input id="geminiKey" type="password" autocomplete="new-password" placeholder="Paste key here — never share it with anyone"></div><button class="btn full" id="saveGemini">SAVE GEMINI KEY</button><button class="btn ghost full" id="testGemini" style="margin-top:9px">TEST GEMINI CONNECTION</button><div class="small muted" id="geminiTestResult" role="status" aria-live="polite" style="margin-top:9px">Connection test has not been run.</div><div class="notice" style="margin-top:13px">The key is encrypted in the app data directory and applied immediately. On Railway, keep the /data volume and CONFIG_ENCRYPTION_KEY stable so the encrypted key remains readable after restarts.</div><div class="divider"></div><div class="panel-head"><div class="panel-title">Notifications</div></div><button class="btn ghost full" id="enableAlerts">ENABLE SOUND + BROWSER ALERTS</button><div class="small muted" style="margin-top:8px">Browser sound needs a user gesture. The server-side WhatsApp bot keeps operating even when the dashboard is closed.</div><div class="divider"></div><div class="metric-line"><span>Memory window</span><strong>Last 20 messages / chat</strong></div><div class="metric-line"><span>Reply variation memory</span><strong>Last 10 replies / chat</strong></div><div class="metric-line"><span>Model</span><strong>Gemini 3.8 Flash</strong></div></div></div>';
 $('saveSettings').addEventListener('click',saveSettings);$('saveGemini').addEventListener('click',saveGemini);$('testGemini').addEventListener('click',testGeminiConnection);$('enableAlerts').addEventListener('click',async function(){allowSound=true;if('Notification'in window){try{var permission=await Notification.requestPermission();toast('Browser notifications: '+permission)}catch(_){toast('Sound enabled for this dashboard session.')}}else toast('Sound enabled for this dashboard session.')});}
 async function saveSettings(){var payload={botEnabled:$('settingBot').checked,replyInGroups:$('settingGroups').checked,dailyDigestEnabled:$('settingDigest').checked,notificationsEnabled:$('settingNotifications').checked,ownerNumber:$('ownerNumber').value,replySpeed:$('replySpeed').value,dailyDigestHour:Number($('digestHour').value)};try{await api('/api/settings',{method:'PATCH',body:JSON.stringify(payload)});await refreshOverview();toast('Settings saved.')}catch(error){toast(error.message)}}
 async function saveGemini(){var key=$('geminiKey').value.trim();if(!key){toast('Paste a Gemini API key first.');return}try{var result=await api('/api/settings/gemini-key',{method:'POST',body:JSON.stringify({apiKey:key})});$('geminiKey').value='';await refreshOverview();toast(result.note||'Gemini key saved.')}catch(error){toast(error.message)}}
@@ -2349,7 +2500,7 @@ async function renderPage(){
   }
  }
 }
-setInterval(async function(){if(!$('app').classList.contains('hidden')&&document.visibilityState==='visible'){await refreshOverview(false);if(currentPage==='stats')renderStats();if(currentPage==='logs')loadLogs()}},12000);
+setInterval(async function(){if(!$('app').classList.contains('hidden')&&document.visibilityState==='visible'){var previousWhatsapp=overview&&JSON.stringify(overview.whatsapp||{});await refreshOverview(false);if(currentPage==='dashboard'&&overview&&previousWhatsapp!==JSON.stringify(overview.whatsapp||{}))renderDashboard();if(currentPage==='stats')renderStats();if(currentPage==='logs')loadLogs()}},12000);
 document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible'&&!$('app').classList.contains('hidden')){refreshOverview(currentPage==='dashboard'||currentPage==='stats');if(currentPage==='logs')loadLogs()}});window.addEventListener('pageshow',function(){if(!$('app').classList.contains('hidden'))refreshOverview(currentPage==='dashboard'||currentPage==='stats')});
 window.addEventListener('resize',function(){if(currentPage==='dashboard'&&overview)drawGlobe(overview.whatsapp.connected)});
 initAmbient();
