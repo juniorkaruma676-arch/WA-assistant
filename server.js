@@ -340,7 +340,7 @@ try {
 }
 
 const APP_NAME = 'MJK ASSISTANT';
-const APP_VERSION = '1.3.3';;
+const APP_VERSION = '1.3.3';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '.mjk-data'));
@@ -348,7 +348,10 @@ const AUTH_DIR = path.join(DATA_DIR, 'whatsapp-auth');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
-const GEMINI_REQUEST_TIMEOUT_MS = Math.max(10000, Math.min(60000, Number(process.env.GEMINI_REQUEST_TIMEOUT_MS || 30000)));
+const parsedGeminiTimeoutMs = Number(process.env.GEMINI_REQUEST_TIMEOUT_MS || 30000);
+const GEMINI_REQUEST_TIMEOUT_MS = Number.isFinite(parsedGeminiTimeoutMs)
+  ? Math.max(10000, Math.min(60000, parsedGeminiTimeoutMs))
+  : 30000;
 const APP_TIMEZONE = process.env.APP_TIMEZONE || 'Africa/Harare';
 const DEFAULT_COUNTRY_CODE = String(process.env.DEFAULT_COUNTRY_CODE || '263').replace(/[^0-9]/g, '') || '263';
 const GEMINI_KEY_FILE = path.join(DATA_DIR, 'gemini-api-key.enc');
