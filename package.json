@@ -1,6 +1,6 @@
 {
   "name": "mjk-assistant",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "private": true,
   "description": "MJK Assistant WhatsApp assistant",
   "engines": {
