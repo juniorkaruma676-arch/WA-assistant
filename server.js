@@ -914,12 +914,16 @@ function geminiUserError(error,status){
  return trimText(error&&error.message?error.message:'Gemini connection failed.',240);
 }
 app.post('/api/gemini/test',requireDashboard,rateLimit({windowMs:60000,max:5,keyPrefix:'gemini-test'}),async(req,res)=>{
- const started=Date.now();
- try{const ai=await getGeminiClient();const response=await ai.models.generateContent({model:GEMINI_MODEL,contents:'Reply with the single word OK.',config:{maxOutputTokens:8}});
-  const output=typeof response.text==='function'?response.text():response.text;if(!String(output||'').trim())throw new Error('Gemini returned an empty test response.');
-  res.json({ok:true,httpStatus:200,modelUsed:GEMINI_MODEL,latencyMs:Date.now()-started});
- }catch(error){const status=geminiStatusCode(error),safe=geminiUserError(error,status);addLog('error','Gemini connection test failed.','Model: '+GEMINI_MODEL+'; HTTP: '+(status||'unknown')+'; '+safe);
-  res.status(status===429?429:502).json({ok:false,httpStatus:status,modelUsed:GEMINI_MODEL,latencyMs:Date.now()-started,error:safe})}
+ const started=Date.now();let modelUsed=GEMINI_MODEL;
+ try{
+  const ai=await getGeminiClient();
+  const generated=await generateGeminiContentWithFallback(ai,'Reply with the single word OK.');
+  modelUsed=generated.model;
+  const output=extractGeminiText(generated.result);
+  if(!output)throw new Error('Gemini returned no text from either configured model. Check the model response and API access.');
+  res.json({ok:true,httpStatus:200,modelUsed,latencyMs:Date.now()-started});
+ }catch(error){const status=geminiStatusCode(error),safe=geminiUserError(error,status);addLog('error','Gemini connection test failed.','Model: '+modelUsed+'; HTTP: '+(status||'unknown')+'; '+safe);
+  res.status(status===429?429:502).json({ok:false,httpStatus:status,modelUsed,latencyMs:Date.now()-started,error:safe})}
 });
 
 let waClient = null;
@@ -1053,7 +1057,8 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       client = new Client({
         authStrategy: new LocalAuth({ clientId: 'mjk-assistant', dataPath: AUTH_DIR }),
         authTimeoutMs: 90000,
-        pairWithPhoneNumber: { phoneNumber: pairingPhoneNumber, showNotification: true, intervalMs: 60000 },
+        // Phone pairing is opt-in. An empty option can stall ordinary QR initialisation.
+        ...(pairingPhoneNumber ? { pairWithPhoneNumber: { phoneNumber: pairingPhoneNumber, showNotification: true, intervalMs: 60000 } } : {}),
         puppeteer: {
           executablePath: browser.path,
           headless: true,
@@ -1550,11 +1555,34 @@ async function getGeminiClient() {
   }
   return geminiClient;
 }
+function extractGeminiText(response){
+ let output=response&&response.text;
+ if(typeof output==='function')output=output.call(response);
+ if(!output&&response&&Array.isArray(response.candidates)){
+  output=response.candidates.flatMap(candidate=>candidate&&candidate.content&&Array.isArray(candidate.content.parts)?candidate.content.parts:[]).map(part=>part&&part.text||'').filter(Boolean).join(' ');
+ }
+ return String(output||'').trim();
+}
+function extractGeminiText(response){
+ let output=response&&response.text;
+ if(typeof output==='function')output=output.call(response);
+ if(!output&&response&&Array.isArray(response.candidates)){
+  output=response.candidates.flatMap(candidate=>candidate&&candidate.content&&Array.isArray(candidate.content.parts)?candidate.content.parts:[]).map(part=>part&&part.text||'').filter(Boolean).join(' ');
+ }
+ return String(output||'').trim();
+}
 async function generateGeminiContentWithFallback(ai,prompt){
  const models=Array.from(new Set([GEMINI_MODEL,GEMINI_FALLBACK_MODEL].filter(Boolean)));let lastError=null;
  for(let i=0;i<models.length;i++){const model=models[i];for(let attempt=0;attempt<3;attempt++){
-  try{return {result:await ai.models.generateContent({model,contents:prompt,config:{maxOutputTokens:1200}}),model}}
-  catch(error){lastError=error;const status=geminiStatusCode(error);if(status!==429&&status!==503)throw error;if(attempt<2){await delay(500*(2**attempt));continue}
+  try{
+   const result=await ai.models.generateContent({model,contents:prompt,config:{maxOutputTokens:1200}});
+   if(!extractGeminiText(result)){
+    lastError=new Error('Gemini model '+model+' returned no text content.');
+    if(i+1<models.length){addLog('warning','Gemini primary model returned an empty response; switching to fallback.','Primary: '+model+'; fallback: '+models[i+1]);break;}
+    throw lastError;
+   }
+   return {result,model};
+  }catch(error){lastError=error;const status=geminiStatusCode(error);if(error.message&&/returned no text content/.test(error.message)){if(i+1<models.length)break;throw error;}if(status!==429&&status!==503)throw error;if(attempt<2){await delay(500*(2**attempt));continue}
    if(i+1<models.length)addLog('warning','Primary Gemini model unavailable after retries; switching to fallback.','Primary: '+model+'; fallback: '+models[i+1]+'; HTTP: '+status);
   }
  }}
@@ -1593,14 +1621,7 @@ async function callGemini(prompt, useSearch = false) {
     }
   }
   const generated=await generateGeminiContentWithFallback(ai,prompt);
-  const result=generated.result;
-  let output=result&&result.text;
-  if (typeof output === 'function') output = output.call(result);
-  if (!output && result && result.candidates && result.candidates[0]) {
-    const parts = result.candidates[0].content && result.candidates[0].content.parts;
-    if (Array.isArray(parts)) output = parts.map(part => part.text || '').join(' ');
-  }
-  return trimText(stripEmoji(output), 5800);
+  return trimText(stripEmoji(extractGeminiText(generated.result)), 5800);
 }
 async function generateReply(chatId, profile, message) {
   const knowledge = findRelevantKnowledge(message);
