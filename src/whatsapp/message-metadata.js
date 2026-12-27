@@ -11,7 +11,7 @@ function phoneFromJid(value) {
   const suffix = '@c.us';
   if (input.toLowerCase().endsWith(suffix)) {
     const number = input.slice(0, -suffix.length);
-    if (/^\\+?\\d{7,15}$/.test(number)) return digits(number);
+    if (/^\+?\d{7,15}$/.test(number)) return digits(number);
   }
   return '';
 }
