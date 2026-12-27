@@ -113,15 +113,18 @@ test('dashboard chat listing never calls WhatsApp Web getChats', () => {
   assert.doesNotMatch(route, /await\s+waClient\.getChats\s*\(/);
 });
 
-test('incoming WhatsApp handler avoids Puppeteer-backed chat/contact lookups', () => {
+test('incoming WhatsApp intake normalizes and persists without blocking on Gemini', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  const start = server.indexOf('async function processIncomingMessage');
-  const end = server.indexOf('function queueIncomingMessage', start);
-  assert.ok(start >= 0 && end > start, 'The incoming-message handler must exist.');
-  const handler = server.slice(start, end);
-  assert.match(handler, /extractInboundMetadata\(message/);
-  assert.doesNotMatch(handler, /message\.getChat\s*\(/);
-  assert.doesNotMatch(handler, /message\.getContact\s*\(/);
+  const start = server.indexOf('function ingestIncomingMessage(message)');
+  const end = server.indexOf('async function processIncomingTask', start);
+  assert.ok(start >= 0 && end > start, 'The immediate inbound intake function must exist.');
+  const intake = server.slice(start, end);
+  assert.match(intake, /extractInboundMetadata\(message/);
+  assert.match(intake, /appendConversation\(chatId, 'user', body\)/);
+  assert.match(intake, /broadcast\('incoming'/);
+  assert.doesNotMatch(intake, /await\s+generateReply\(/);
+  assert.doesNotMatch(intake, /message\.getChat\s*\(/);
+  assert.doesNotMatch(intake, /message\.getContact\s*\(/);
 });
 
 test('all app WhatsApp sends route through the single outbound queue', () => {
@@ -176,7 +179,7 @@ test('manual send API acknowledges queue without awaiting Puppeteer send', () =>
 
 test('Gemini failures and WhatsApp delivery failures are counted separately', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  const start = server.indexOf('async function processIncomingMessage');
+  const start = server.indexOf('async function processIncomingTask(task)');
   const end = server.indexOf('function queueIncomingMessage', start);
   const handler = server.slice(start, end);
   assert.match(handler, /Gemini response generation failed/);
@@ -184,10 +187,15 @@ test('Gemini failures and WhatsApp delivery failures are counted separately', ()
   assert.equal((server.match(/deliveryErrors/g) || []).length >= 2, true);
 });
 
-test('Puppeteer protocol calls have a bounded 20-second timeout', () => {
+test('WhatsApp runtime uses native WebSockets and never launches Chromium', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  assert.match(server, /WHATSAPP_PROTOCOL_TIMEOUT_MS = 20000/);
-  assert.match(server, /protocolTimeout: WHATSAPP_PROTOCOL_TIMEOUT_MS/);
+  const adapter = fs.readFileSync(path.join(__dirname, '..', 'src/whatsapp/baileys-adapter.js'), 'utf8');
+  assert.match(server, /baileys-adapter/);
+  assert.doesNotMatch(server, /require\(['"]puppeteer['"]\)/);
+  assert.doesNotMatch(server, /require\(['"]whatsapp-web\.js['"]\)/);
+  assert.match(adapter, /makeWASocket\(/);
+  assert.match(adapter, /socket\.connect\(\)/);
+  assert.doesNotMatch(adapter, /puppeteer/);
 });
 
 test('manual send UI disables the button during queue submission and reports queue status', () => {
@@ -197,12 +205,14 @@ test('manual send UI disables the button during queue submission and reports que
   assert.match(server, /eventSource\.addEventListener\('send-status'/);
 });
 
-test('WhatsApp protocol timeout triggers saved-session reconnect without clearing auth data', () => {
+test('WebSocket disconnects use controlled reconnect and preserve Baileys credentials', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  assert.match(server, /protocolTimeout: WHATSAPP_PROTOCOL_TIMEOUT_MS/);
-  assert.match(server, /WhatsApp Web stopped responding during a send/);
-  assert.match(server, /planReconnect\('WhatsApp Web browser command timed out during an outbound send\.'/);
-  assert.doesNotMatch(server, /rmSync\([^\n]*whatsapp-auth|rmSync\([^\n]*session-mjk-assistant/);
+  const adapter = fs.readFileSync(path.join(__dirname, '..', 'src/whatsapp/baileys-adapter.js'), 'utf8');
+  assert.match(adapter, /socket\.ev\.on\('connection\.update'/);
+  assert.match(adapter, /this\.emit\('disconnected', reason\)/);
+  assert.match(server, /planReconnect\(/);
+  assert.match(server, /session-mjk-assistant-baileys/);
+  assert.doesNotMatch(server, /rmSync\([^\n]*session-mjk-assistant-baileys/);
 });
 
 test('reply policy rejection is logged with its reason', () => {
@@ -211,10 +221,16 @@ test('reply policy rejection is logged with its reason', () => {
   assert.match(server, /reason=' \+ decision\.reason/);
 });
 
-test('incoming WhatsApp event receipt is logged before message processing', () => {
+test('incoming WhatsApp event is ingested and broadcast before reply queue execution', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const start = server.indexOf('function queueIncomingMessage(message)');
+  const end = server.indexOf("app.get('/api/chats'", start);
+  assert.ok(start >= 0 && end > start, 'The incoming queue must exist.');
+  const queue = server.slice(start, end);
+  assert.match(queue, /const task = ingestIncomingMessage\(message\)/);
+  assert.match(queue, /previous\.then\(\(\) => processIncomingTask\(task\)\)/);
+  assert.match(server, /broadcast\('incoming'/);
   assert.match(server, /WhatsApp inbound message event received/);
-  assert.match(server, /queueIncomingMessage\(message\)/);
 });
 
 
