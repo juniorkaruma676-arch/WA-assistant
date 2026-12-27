@@ -196,3 +196,23 @@ test('manual send UI disables the button during queue submission and reports que
   assert.match(server, /Message queued for WhatsApp delivery/);
   assert.match(server, /eventSource\.addEventListener\('send-status'/);
 });
+
+test('WhatsApp protocol timeout triggers saved-session reconnect without clearing auth data', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.match(server, /protocolTimeout: WHATSAPP_PROTOCOL_TIMEOUT_MS/);
+  assert.match(server, /WhatsApp Web stopped responding during a send/);
+  assert.match(server, /planReconnect\('WhatsApp Web browser command timed out during an outbound send\.'/);
+  assert.doesNotMatch(server, /rmSync\([^\n]*whatsapp-auth|rmSync\([^\n]*session-mjk-assistant/);
+});
+
+test('reply policy rejection is logged with its reason', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.match(server, /Automatic reply skipped by chat policy/);
+  assert.match(server, /reason=' \+ decision\.reason/);
+});
+
+test('incoming WhatsApp event receipt is logged before message processing', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.match(server, /WhatsApp inbound message event received/);
+  assert.match(server, /queueIncomingMessage\(message\)/);
+});
