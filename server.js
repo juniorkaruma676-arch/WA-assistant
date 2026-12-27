@@ -1921,9 +1921,21 @@ function spamIsCoolingDown(chatId) {
   spamTrackers.set(chatId, bucket);
   return false;
 }
-function allowedToReply(chatId,isGroup){
- const profile=state.chatProfiles[chatId];
- return evaluateChatPolicy({paused:Boolean(profile&&profile.paused),excluded:state.settings.excludeChats.includes(chatId),allowListConfigured:state.settings.allowChats.length>0,allowed:state.settings.allowChats.includes(chatId),isGroup:Boolean(isGroup),replyInGroups:Boolean(state.settings.replyInGroups),botEnabled:Boolean(state.settings.botEnabled)}).allowed;
+function allowedToReply(chatId, isGroup) {
+  const profile = state.chatProfiles[chatId];
+  const decision = evaluateChatPolicy({
+    paused: Boolean(profile && profile.paused),
+    excluded: state.settings.excludeChats.includes(chatId),
+    allowListConfigured: state.settings.allowChats.length > 0,
+    allowed: state.settings.allowChats.includes(chatId),
+    isGroup: Boolean(isGroup),
+    replyInGroups: Boolean(state.settings.replyInGroups),
+    botEnabled: Boolean(state.settings.botEnabled)
+  });
+  if (!decision.allowed) {
+    addLog('info', 'Automatic reply skipped by chat policy.', 'reason=' + decision.reason + '; kind=' + (isGroup ? 'group' : 'direct'));
+  }
+  return decision.allowed;
 }
 function replyDelay() {
   // Keep a tiny anti-burst buffer without making normal replies feel delayed.
@@ -1950,7 +1962,12 @@ async function sendWhatsAppMessage(chatId, text, options = {}) {
       if (elapsedMs > 5000) addLog('warning', 'WhatsApp outbound send was slower than expected.', 'elapsedMs=' + elapsedMs + '; queueWaitMs=' + (startedAt - enqueuedAt));
       return result;
     } catch (error) {
-      addLog('error', 'WhatsApp outbound send failed.', 'elapsedMs=' + (Date.now() - startedAt) + '; queueWaitMs=' + (startedAt - enqueuedAt) + '; ' + trimText(error && error.message || error, 450));
+      const errorText = trimText(error && error.message || error, 450);
+      addLog('error', 'WhatsApp outbound send failed.', 'elapsedMs=' + (Date.now() - startedAt) + '; queueWaitMs=' + (startedAt - enqueuedAt) + '; ' + errorText);
+      if (client === waClient && /Runtime\\.callFunctionOn timed out|Protocol error.*timed out|Target closed|Session closed|Execution context was destroyed|WebSocket.*closed/i.test(errorText)) {
+        addLog('warning', 'WhatsApp Web stopped responding during a send; restoring the saved session without deleting its login.', errorText);
+        planReconnect('WhatsApp Web browser command timed out during an outbound send.');
+      }
       throw error;
     }
   });
