@@ -2181,12 +2181,14 @@ setInterval(async () => {
 // is restored when present; a genuinely new installation immediately enters
 // the QR state instead of waiting for the dashboard's CONNECT button.
 const whatsappProfileExistsAtBoot = fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'));
-setTimeout(() => {
-  const bootReason = whatsappProfileExistsAtBoot ? 'saved-session-restore' : 'fresh-default-start';
-  startWhatsApp(bootReason).catch(error => {
-    console.error('[MJK] WhatsApp automatic boot start failed:', error.message || String(error));
-  });
-}, 2500).unref();
+if (process.env.NODE_ENV !== 'test') {
+  setTimeout(() => {
+    const bootReason = whatsappProfileExistsAtBoot ? 'saved-session-restore' : 'fresh-default-start';
+    startWhatsApp(bootReason).catch(error => {
+      console.error('[MJK] WhatsApp automatic boot start failed:', error.message || String(error));
+    });
+  }, 2500).unref();
+}
 
 const server = http.createServer(app);
 server.requestTimeout = 30000;
