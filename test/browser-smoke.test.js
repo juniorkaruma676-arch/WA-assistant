@@ -164,11 +164,12 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
       const node = document.querySelector('#topBotToggle');
       return node && node.textContent.trim() !== previous && !node.textContent.includes('SAVING');
     }, { timeout: 10000 }, initialToggle);
+    const pausedToggle = await page.$eval('#topBotToggle', node => node.textContent.trim());
     await page.click('#topBotToggle');
     await page.waitForFunction(previous => {
       const node = document.querySelector('#topBotToggle');
       return node && node.textContent.trim() !== previous && !node.textContent.includes('SAVING');
-    }, { timeout: 10000 }, (await page.$eval('#topBotToggle', node => node.textContent.trim())));
+    }, { timeout: 10000 }, pausedToggle);
 
     // Clear Logs must ask for confirmation and leave the server-side audit record.
     await page.goto(baseUrl + '/logs', { waitUntil: 'domcontentloaded' });
