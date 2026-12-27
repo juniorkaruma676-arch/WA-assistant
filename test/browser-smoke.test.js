@@ -168,7 +168,13 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     assert.match(await page.$eval('#content', node => node.innerText), /OWNER ONLY/);
     await page.type('#teachQuestion', 'What is the MJK CI test?');
     await page.type('#teachAnswer', 'A private browser regression test.');
+    const teachSaveResponsePromise = page.waitForResponse(response =>
+      response.url().endsWith('/api/teach') && response.request().method() === 'POST');
     await page.click('#saveLesson');
+    const teachSaveResponse = await teachSaveResponsePromise;
+    const teachSaveData = await teachSaveResponse.json();
+    assert.equal(teachSaveResponse.status(), 200);
+    assert.equal(teachSaveData.persisted, true, 'Teach Bot must confirm a completed disk write.');
     await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('Knowledge saved.'));
     assert.ok(await page.$eval('#toast', node => getComputedStyle(node).color), 'Toast text color should be defined.');
 
@@ -191,6 +197,20 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     await page.click('#testGemini');
     await page.waitForFunction(() => document.querySelector('#geminiTestResult')?.textContent.includes('SUCCESS'));
 
+    // A settings change must report that the disk write is complete, and survive
+    // a fresh page load instead of only changing the in-memory dashboard view.
+    await page.click('#settingGroups');
+    const settingsSaveResponsePromise = page.waitForResponse(response =>
+      response.url().endsWith('/api/settings') && response.request().method() === 'PATCH');
+    await page.click('#saveSettings');
+    const settingsSaveResponse = await settingsSaveResponsePromise;
+    const settingsSaveData = await settingsSaveResponse.json();
+    assert.equal(settingsSaveResponse.status(), 200);
+    assert.equal(settingsSaveData.persisted, true, 'Settings must not report success before the persistent write finishes.');
+    await page.goto(baseUrl + '/settings', { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#settingGroups', { visible: true });
+    assert.equal(await page.$eval('#settingGroups', node => node.checked), true, 'Saved settings must survive navigation and page reload.');
+
     // CONNECT and phone-number pairing controls must route requests and leave
     // the dashboard responsive. CI stubs only the external WhatsApp provider.
     await page.goto(baseUrl + '/dashboard', { waitUntil: 'domcontentloaded' });
@@ -200,6 +220,19 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     await page.type('#pairPhone', '263771234567');
     await page.click('#pairConnect');
     await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('Pairing request started.'));
+
+    // Exercise per-chat control persistence through the authenticated API.
+    const controlResponse = await page.evaluate(async () => {
+      const response = await fetch('/api/chats/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ id: '263771234567@c.us', action: 'pause' })
+      });
+      return { status: response.status, data: await response.json() };
+    });
+    assert.equal(controlResponse.status, 200);
+    assert.equal(controlResponse.data.persisted, true, 'Per-chat controls must confirm durable storage.');
 
     // Exercise the actual local pause/resume endpoint through the visible control.
     const toggle = await page.$('#topBotToggle');
@@ -226,6 +259,13 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
       const data = await response.json();
       return Array.isArray(data.logs) && data.logs.length === 1 && data.logs[0].message === 'Logs cleared by administrator';
     }, { timeout: 10000 });
+
+    // Confirm application state is really present in the volume-backed state file.
+    const persistedState = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+    assert.equal(persistedState.settings.replyInGroups, true, 'Settings flag was not persisted to disk.');
+    assert.equal(persistedState.settings.botEnabled, true, 'Bot toggle state was not persisted to disk.');
+    assert.ok(persistedState.knowledge.some(item => item.question === 'What is the MJK CI test?'), 'Teaching entry was not persisted to disk.');
+    assert.equal(persistedState.chatProfiles['263771234567@c.us'].paused, true, 'Per-chat pause was not persisted to disk.');
 
     // Lock dashboard must clear access and return to the login screen.
     await page.click('#logoutButton');
