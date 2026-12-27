@@ -199,7 +199,7 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
 
     // A settings change must report that the disk write is complete, and survive
     // a fresh page load instead of only changing the in-memory dashboard view.
-    await page.click('#settingGroups');
+    await page.$eval('#settingGroups', node => node.click());
     const settingsSaveResponsePromise = page.waitForResponse(response =>
       response.url().endsWith('/api/settings') && response.request().method() === 'PATCH');
     await page.click('#saveSettings');
