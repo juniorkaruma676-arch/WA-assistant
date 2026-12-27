@@ -154,10 +154,59 @@ class Client extends EventEmitter {
 
     socket.ev.on('connection.update', update => {
       if (this.intentionalClose || socket !== this.socket) return;
+
       if (update.qr) {
-    
-    // Attach every listener before starting the socket. connect() resolves only
-    // after WhatsApp login, so do not await it here: QR/auth events drive status.
+        if (this.pairWithPhoneNumber?.phoneNumber) {
+          const phone = String(this.pairWithPhoneNumber.phoneNumber).replace(/\D/g, '');
+          if (!this.pairingRequested && phone) {
+            this.pairingRequested = true;
+            socket.requestPairingCode(phone).then(code => {
+              if (!this.intentionalClose && socket === this.socket && code) this.emit('code', String(code));
+            }).catch(error => {
+              this.pairingRequested = false;
+              if (!this.intentionalClose && socket === this.socket) this.emit('error', error);
+            });
+          }
+        } else {
+          this.emit('qr', update.qr);
+        }
+      }
+
+      if (update.connection === 'open') {
+        const rawId = String(socket.user?.id || '');
+        const user = rawId.split('@')[0].split(':')[0].replace(/\D/g, '');
+        this.info = { wid: { user } };
+        this.emitAuthenticated();
+        this.emit('ready');
+      }
+
+      if (update.connection === 'close') {
+        const error = update.lastDisconnect?.error;
+        const statusCode = Number(error?.output?.statusCode || error?.data?.statusCode || 0);
+        const reason = statusCode === 401 ? 'LOGOUT' : 'CONNECTION_CLOSED_' + (statusCode || 'UNKNOWN');
+        this.socket = null;
+        if (statusCode === 401) {
+          this.emit('auth_failure', 'WhatsApp logged this linked device out. A new QR link is required.');
+        }
+        this.emit('disconnected', reason);
+      }
+    });
+
+    socket.ev.on('messages.upsert', event => {
+      if (this.intentionalClose || socket !== this.socket) return;
+      if (!event || !Array.isArray(event.messages) || event.type !== 'notify') return;
+      for (const raw of event.messages) {
+        const id = String(raw?.key?.id || '');
+        if (id) this.rememberMessage(id, raw?.message);
+        const normalized = normalizeInboundMessage(raw);
+        if (normalized.from && normalized.id.id && normalized.body && !normalized.fromMe) {
+          this.emit('message', normalized);
+        }
+      }
+    });
+
+    // Register all listeners before connecting. connect() resolves only after
+    // login, so leave it running in the background while QR/auth events arrive.
     const connecting = socket.connect();
     if (connecting && typeof connecting.catch === 'function') {
       connecting.catch(error => {
