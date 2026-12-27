@@ -8,8 +8,12 @@ function phoneFromJid(value) {
   if (typeof value !== 'string') return '';
   const input = value.trim();
   if (/^\+?\d{7,15}$/.test(input)) return digits(input);
-  const match = input.match(/^(\\d{7,15})@c\\.us$/i);
-  return match ? match[1] : '';
+  const suffix = '@c.us';
+  if (input.toLowerCase().endsWith(suffix)) {
+    const number = input.slice(0, -suffix.length);
+    if (/^\\+?\\d{7,15}$/.test(number)) return digits(number);
+  }
+  return '';
 }
 
 function serializedId(value) {
