@@ -112,4 +112,50 @@ function clearStaleChromiumProfileLocks(profileDir, options = {}) {
   return { status: 'stale-lock-cleared', removed, ownerHost, ownerPid, reason };
 }
 
-module.exports = { clearStaleChromiumProfileLocks };
+/**
+ * Intentionally resets one LocalAuth profile for an explicit fresh-link
+ * operation. The caller must first stop and await the WhatsApp browser.
+ * The parent auth directory and all other client profiles remain untouched.
+ */
+function resetLocalAuthProfile(authDir, clientId = 'mjk-assistant', options = {}) {
+  if (!/^[-_\\w]+$/i.test(String(clientId))) {
+    throw new TypeError('Invalid WhatsApp LocalAuth client ID.');
+  }
+
+  const pathImpl = options.path || path;
+  const fsImpl = options.fs || fs;
+  const root = pathImpl.resolve(authDir);
+  const profileDir = pathImpl.resolve(root, 'session-' + clientId);
+  if (pathImpl.dirname(profileDir) !== root) {
+    throw new Error('WhatsApp LocalAuth profile path escaped its auth directory.');
+  }
+
+  let stat;
+  try {
+    stat = fsImpl.lstatSync(profileDir);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return { status: 'already-clean', removed: false };
+    throw error;
+  }
+
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error('WhatsApp LocalAuth profile is not a regular directory; refusing to remove it.');
+  }
+
+  const lock = clearStaleChromiumProfileLocks(profileDir, options);
+  if (lock.status === 'active-lock') {
+    const error = new Error('WhatsApp Chrome still owns this LocalAuth profile (' + lock.ownerHost + ':' + lock.ownerPid + '). The session was preserved.');
+    error.code = 'WHATSAPP_PROFILE_IN_USE';
+    throw error;
+  }
+  if (!['no-lock', 'stale-lock-cleared'].includes(lock.status)) {
+    const error = new Error('Chromium profile lock could not be safely verified (' + lock.status + '). The WhatsApp session was preserved.');
+    error.code = 'WHATSAPP_PROFILE_LOCK_UNVERIFIED';
+    throw error;
+  }
+
+  fsImpl.rmSync(profileDir, { recursive: true, force: true });
+  return { status: 'reset', removed: true, lockRecovery: lock.status };
+}
+
+module.exports = { clearStaleChromiumProfileLocks, resetLocalAuthProfile };
