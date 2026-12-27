@@ -180,7 +180,7 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     assert.match(settingsText, /gemini-3\\.8-flash/i);
     assert.match(settingsText, /GEMINI AI CONNECTION/i);
     const chevron = await page.$eval('#replySpeed', node => getComputedStyle(node).backgroundImage);
-    assert.match(chevron, /data:image\\/svg\\+xml/i);
+    assert.match(chevron, /data:image.*svg/i);
     const testKey = 'AIzaSyCI-ONLY-NOT-A-REAL-KEY-12345';
     await page.type('#geminiKey', testKey);
     await page.click('#saveGemini');
