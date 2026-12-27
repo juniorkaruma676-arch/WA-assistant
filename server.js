@@ -340,7 +340,7 @@ try {
 }
 
 const APP_NAME = 'MJK ASSISTANT';
-const APP_VERSION = '1.3.3';
+const APP_VERSION = '1.3.4';;
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '.mjk-data'));
@@ -363,6 +363,7 @@ const MAX_REPLY_MEMORY = 10;
 const WHATSAPP_START_TIMEOUT_MS = 120000;
 const WHATSAPP_INIT_TIMEOUT_MS = 90000;
 const WHATSAPP_READY_TIMEOUT_MS = 120000;
+const WHATSAPP_PROTOCOL_TIMEOUT_MS = 20000;
 const QR_REFRESH_WINDOW_MS = 60000;
 const QR_REFRESH_AT_MS = 40000;
 const QR_REFRESH_GUARD_MS = 15000;
@@ -408,7 +409,7 @@ const DEFAULT_STATE = {
     dailyDigestHour: 19,
     notificationsEnabled: true
   },
-  metrics: { totalMessages: 0, totalReplies: 0, totalHandovers: 0, aiErrors: 0 },
+  metrics: { totalMessages: 0, totalReplies: 0, totalHandovers: 0, aiErrors: 0, deliveryErrors: 0 },
   daily: { date: '', incoming: 0, replies: 0, byChat: {} },
   dailyDigestSent: '',
   dailyDigestAttempted: '',
@@ -1184,7 +1185,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
             '--disable-renderer-backgrounding', '--renderer-process-limit=1'
           ],
           timeout: 60000,
-          protocolTimeout: 120000
+          protocolTimeout: WHATSAPP_PROTOCOL_TIMEOUT_MS
         },
         // There is one controlled browser on this service. Disabling takeover
         // also avoids a legacy WAWebSocketModel call on WhatsApp's /login route.
@@ -1326,7 +1327,12 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         }
       });
       client.on('message', message => {
-        if (waClient === client) queueIncomingMessage(message);
+        if (waClient !== client) return;
+        const from = String(message && message.from || '');
+        const kind = from.endsWith('@g.us') ? 'group' : from.endsWith('@lid') ? 'lid' : 'direct';
+        const messageId = message && message.id && (message.id._serialized || message.id.id) || 'unidentified';
+        addLog('info', 'WhatsApp inbound message event received.', 'kind=' + kind + '; messageId=' + String(messageId).slice(0, 100));
+        queueIncomingMessage(message);
       });
 
       // Do not let an unresponsive browser leave the dashboard stuck on STARTING forever.
@@ -1915,27 +1921,67 @@ function spamIsCoolingDown(chatId) {
   spamTrackers.set(chatId, bucket);
   return false;
 }
-function allowedToReply(chatId,isGroup){
- const profile=state.chatProfiles[chatId];
- return evaluateChatPolicy({paused:Boolean(profile&&profile.paused),excluded:state.settings.excludeChats.includes(chatId),allowListConfigured:state.settings.allowChats.length>0,allowed:state.settings.allowChats.includes(chatId),isGroup:Boolean(isGroup),replyInGroups:Boolean(state.settings.replyInGroups),botEnabled:Boolean(state.settings.botEnabled)}).allowed;
+function allowedToReply(chatId, isGroup) {
+  const profile = state.chatProfiles[chatId];
+  const decision = evaluateChatPolicy({
+    paused: Boolean(profile && profile.paused),
+    excluded: state.settings.excludeChats.includes(chatId),
+    allowListConfigured: state.settings.allowChats.length > 0,
+    allowed: state.settings.allowChats.includes(chatId),
+    isGroup: Boolean(isGroup),
+    replyInGroups: Boolean(state.settings.replyInGroups),
+    botEnabled: Boolean(state.settings.botEnabled)
+  });
+  if (!decision.allowed) {
+    addLog('info', 'Automatic reply skipped by chat policy.', 'reason=' + decision.reason + '; kind=' + (isGroup ? 'group' : 'direct'));
+  }
+  return decision.allowed;
 }
 function replyDelay() {
-  if (state.settings.replySpeed === 'ultra') return 350 + Math.floor(Math.random() * 350);
-  if (state.settings.replySpeed === 'fast') return 650 + Math.floor(Math.random() * 450);
-  return 1100 + Math.floor(Math.random() * 800);
+  // Keep a tiny anti-burst buffer without making normal replies feel delayed.
+  if (state.settings.replySpeed === 'ultra') return Math.floor(Math.random() * 80);
+  if (state.settings.replySpeed === 'fast') return 80 + Math.floor(Math.random() * 120);
+  return 150 + Math.floor(Math.random() * 200);
 }
 function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 async function sendWhatsAppMessage(chatId, text, options = {}) {
   const destination = trimText(chatId, 180);
   const body = trimText(text, 5500);
   if (!destination || !body) throw new Error('WhatsApp message destination and body are required.');
+  const enqueuedAt = Date.now();
   return whatsappOutboundQueue.run(async () => {
     const client = waClient;
     if (!client || waStatus !== 'connected') throw new Error('WhatsApp is not connected.');
     const waitMs = Number(options.delayMs || 0);
-    if (waitMs > 0) await delay(Math.max(0, Math.min(5000, waitMs)));
+    if (waitMs > 0) await delay(Math.max(0, Math.min(1000, waitMs)));
     if (client !== waClient || waStatus !== 'connected') throw new Error('WhatsApp disconnected before this queued message could be sent.');
-    return client.sendMessage(destination, body);
+    const startedAt = Date.now();
+    try {
+      const result = await client.sendMessage(destination, body);
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs > 5000) addLog('warning', 'WhatsApp outbound send was slower than expected.', 'elapsedMs=' + elapsedMs + '; queueWaitMs=' + (startedAt - enqueuedAt));
+      return result;
+    } catch (error) {
+      const errorText = trimText(error && error.message || error, 450);
+      addLog('error', 'WhatsApp outbound send failed.', 'elapsedMs=' + (Date.now() - startedAt) + '; queueWaitMs=' + (startedAt - enqueuedAt) + '; ' + errorText);
+      if (client === waClient && /Runtime\\.callFunctionOn timed out|Protocol error.*timed out|Target closed|Session closed|Execution context was destroyed|WebSocket.*closed/i.test(errorText)) {
+        addLog('warning', 'WhatsApp Web stopped responding during a send; restoring the saved session without deleting its login.', errorText);
+        planReconnect('WhatsApp Web browser command timed out during an outbound send.');
+      }
+      throw error;
+    }
+  });
+}
+function recordDeliveryFailure(chatId, stage, error, operationId = '') {
+  state.metrics.deliveryErrors = Number(state.metrics.deliveryErrors || 0) + 1;
+  saveStateSoon();
+  const detail = trimText(error && error.message || error || 'Unknown WhatsApp delivery error.', 350);
+  addLog('error', 'WhatsApp message delivery failed during ' + stage + '.', detail);
+  broadcast('send-status', {
+    operationId,
+    chatId,
+    status: 'failed',
+    error: detail
   });
 }
 async function sendOwnerNotice(text) {
@@ -2087,23 +2133,33 @@ async function processIncomingMessage(message) {
   if (await handleSpecialCommand(message, chatId, profile, senderNumber, owner)) return;
   if (!allowedToReply(chatId, isGroup)) return;
   if (!owner && spamIsCoolingDown(chatId)) return;
+  let response;
   try {
-    const response = await generateReply(chatId, profile, body);
-    await sendBotReply(chatId, response, profile);
+    response = await generateReply(chatId, profile, body);
   } catch (error) {
     if (error && error.code === 'DUPLICATE_REPLY_BLOCKED') {
       addLog('safety', 'Repeated AI reply blocked for ' + (profile.name || chatId) + '. No message was sent.');
       return;
     }
-    state.metrics.aiErrors += 1;
+    state.metrics.aiErrors = Number(state.metrics.aiErrors || 0) + 1;
     saveStateSoon();
-    addLog('error', 'AI reply failed for ' + (profile.name || chatId) + ': ' + error.message);
-    if (waClient && waStatus === 'connected') {
-      const fallback = process.env.GEMINI_API_KEY
-        ? 'My AI engine is having a technical moment. Give me a little space and try that message again.'
-        : 'The AI brain is not connected yet. MJK needs to add the Gemini API key in the dashboard settings before I can answer properly.';
-      try { await sendBotReply(chatId, fallback, profile); } catch (sendError) { addLog('error', 'Fallback reply failed: ' + sendError.message); }
+    addLog('error', 'Gemini response generation failed for ' + (profile.name || chatId) + '.', trimText(error && error.message || error, 400));
+    // A single short service notice is sent only when generation failed.
+    const fallback = process.env.GEMINI_API_KEY
+      ? 'I could not reach my AI service just now. Please try again shortly.'
+      : 'The AI service is not configured yet. Please contact the administrator.';
+    try {
+      await sendBotReply(chatId, fallback, profile);
+    } catch (sendError) {
+      recordDeliveryFailure(chatId, 'AI error notice', sendError);
     }
+    return;
+  }
+
+  try {
+    await sendBotReply(chatId, response, profile);
+  } catch (error) {
+    recordDeliveryFailure(chatId, 'AI reply', error);
   }
 }
 function queueIncomingMessage(message) {
@@ -2183,13 +2239,32 @@ app.delete('/api/chat/:id/memory', requireDashboard, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/chats/send',requireDashboard,rateLimit({windowMs:10000,max:8,keyPrefix:'manual-send'}),async(req,res)=>{
+app.post('/api/chats/send', requireDashboard, rateLimit({ windowMs: 10000, max: 8, keyPrefix: 'manual-send' }), (req, res) => {
   const chatId = trimText(req.body && req.body.chatId, 180);
   const body = stripEmoji(trimText(req.body && req.body.message, 5500));
-  if (!chatId || !/@(c\.us|g\.us|lid)$/.test(chatId) || !body) return res.status(400).json({ ok: false, error: 'Choose a chat and enter a message.' });
-  if (!waClient || waStatus !== 'connected') return res.status(503).json({ ok: false, error: 'WhatsApp is not connected.' });
-  try {
-    await sendWhatsAppMessage(chatId, body);
+  if (!chatId || !/@(c\.us|g\.us|lid)$/.test(chatId) || !body) {
+    return res.status(400).json({ ok: false, error: 'Choose a chat and enter a message.' });
+  }
+  if (!waClient || waStatus !== 'connected') {
+    return res.status(503).json({ ok: false, error: 'WhatsApp is not connected.' });
+  }
+  if (whatsappOutboundQueue.pending >= 40) {
+    return res.status(503).json({ ok: false, error: 'WhatsApp is busy sending earlier messages. Try again shortly.' });
+  }
+
+  // Do not hold the mobile dashboard request open while Puppeteer sends.
+  // Queue the send immediately, then report its completion over the event stream.
+  const operationId = crypto.randomUUID();
+  const queuedAt = new Date().toISOString();
+  const sendPromise = sendWhatsAppMessage(chatId, body);
+  res.status(202).json({
+    ok: true,
+    queued: true,
+    operationId,
+    queuePosition: whatsappOutboundQueue.pending
+  });
+
+  sendPromise.then(() => {
     const profile = getProfile(chatId, '', '', chatId.endsWith('@g.us'));
     appendConversation(chatId, 'assistant', body);
     profile.lastOutboundAt = new Date().toISOString();
@@ -2197,10 +2272,12 @@ app.post('/api/chats/send',requireDashboard,rateLimit({windowMs:10000,max:8,keyP
     state.metrics.totalReplies += 1;
     updateDailyReply();
     saveStateSoon();
-    addLog('operator', 'Manual dashboard reply sent to ' + (profile.name || chatId) + '.');
+    addLog('operator', 'Manual dashboard message accepted by WhatsApp transport for ' + (profile.name || chatId) + '.', 'operationId=' + operationId + '; queuedAt=' + queuedAt);
     broadcast('reply', { chatId, name: profile.name || chatId, text: body, time: profile.lastOutboundAt });
-    res.json({ ok: true });
-  } catch (error) { res.status(500).json({ ok: false, error: error.message }); }
+    broadcast('send-status', { operationId, chatId, status: 'accepted' });
+  }).catch(error => {
+    recordDeliveryFailure(chatId, 'manual dashboard message', error, operationId);
+  });
 });
 
 function dailyReportText() {
@@ -2456,14 +2533,14 @@ document.addEventListener('click',function(event){var nav=event.target.closest('
 $('topConnect').addEventListener('click',function(){setPage('dashboard');connectWhatsApp()});
 $('topBotToggle').addEventListener('click',toggleBot);
 function runBackground(task){Promise.resolve().then(task).catch(function(error){console.warn('[MJK] Background dashboard update failed:',error);if($('app')&&!$('app').classList.contains('hidden')&&$('content')&&/Opening|Loading/.test($('content').innerText||''))renderPageError(error);else toast(error.message||'A background update failed.')})}
-function connectEvents(){if(eventSource)return;eventSource=new EventSource('/api/events');eventSource.addEventListener('state',function(){runBackground(async function(){await refreshOverview(currentPage==='dashboard'||currentPage==='stats')})});eventSource.addEventListener('incoming',function(event){var data={};try{data=JSON.parse(event.data||'{}')}catch(_){}toast('New message: '+(data.name||'contact'));notifyNewMessage(data);if(currentPage==='chats')runBackground(async function(){await loadChats();renderChatPicker()})});eventSource.addEventListener('reply',function(){if(currentPage==='chats')runBackground(function(){return loadThread(selectedChat)})});eventSource.addEventListener('knowledge',function(){if(currentPage==='teach')runBackground(loadKnowledge)});eventSource.addEventListener('log',function(){if(currentPage==='logs')runBackground(loadLogs)});eventSource.addEventListener('logs-cleared',function(){logCache=[];if(currentPage==='logs')runBackground(loadLogs)});eventSource.onerror=function(){/* EventSource retries automatically. */};}
+function connectEvents(){if(eventSource)return;eventSource=new EventSource('/api/events');eventSource.addEventListener('state',function(){runBackground(async function(){await refreshOverview(currentPage==='dashboard'||currentPage==='stats')})});eventSource.addEventListener('incoming',function(event){var data={};try{data=JSON.parse(event.data||'{}')}catch(_){}toast('New message: '+(data.name||'contact'));notifyNewMessage(data);if(currentPage==='chats')runBackground(async function(){await loadChats();renderChatPicker()})});eventSource.addEventListener('reply',function(){if(currentPage==='chats')runBackground(function(){return loadThread(selectedChat)})});eventSource.addEventListener('send-status',function(event){var data={};try{data=JSON.parse(event.data||'{}')}catch(_){}if(data.status==='accepted'){if(currentPage==='chats'&&data.chatId===selectedChat)runBackground(function(){return loadThread(selectedChat)});toast('WhatsApp accepted the manual message.')}else if(data.status==='failed'&&(!data.chatId||data.chatId===selectedChat)){toast('WhatsApp send failed: '+(data.error||'Check System Logs.'))}});eventSource.addEventListener('knowledge',function(){if(currentPage==='teach')runBackground(loadKnowledge)});eventSource.addEventListener('log',function(){if(currentPage==='logs')runBackground(loadLogs)});eventSource.addEventListener('logs-cleared',function(){logCache=[];if(currentPage==='logs')runBackground(loadLogs)});eventSource.onerror=function(){/* EventSource retries automatically. */};}
 function notifyNewMessage(data){if(overview&&overview.settings&&overview.settings.notificationsEnabled&&allowSound){try{var AC=window.AudioContext||window.webkitAudioContext;if(AC){var ctx=new AC(),osc=ctx.createOscillator(),gain=ctx.createGain();osc.frequency.value=780;gain.gain.value=.035;osc.connect(gain);gain.connect(ctx.destination);osc.start();osc.stop(ctx.currentTime+.09);osc.onended=function(){ctx.close()}}}catch(_){}}if(overview&&overview.settings&&overview.settings.notificationsEnabled&&'Notification'in window&&Notification.permission==='granted'&&document.hidden){new Notification('MJK Assistant — new message',{body:(data.name||'A contact')+' sent a message.'})}}
 function normalizeOverview(data){
  if(!data||typeof data!=='object'||Array.isArray(data))throw new Error('The overview API returned an invalid response.');
  return Object.assign({},data,{
   settings:Object.assign({botEnabled:false,replyInGroups:false,allowChats:[],excludeChats:[],ownerNumber:'',replySpeed:'standard',dailyDigestEnabled:false,dailyDigestHour:19,notificationsEnabled:false,geminiConfigured:false},data.settings&&typeof data.settings==='object'?data.settings:{}),
   whatsapp:Object.assign({status:'disconnected',connected:false,qr:'',qrExpired:false,qrRefreshPending:false,readyPending:false,pairingCode:'',pairingPhone:'',account:'',lastError:'',sessionSaved:false},data.whatsapp&&typeof data.whatsapp==='object'?data.whatsapp:{}),
-  metrics:Object.assign({totalMessages:0,totalReplies:0,totalHandovers:0,aiErrors:0,activeChats:0},data.metrics&&typeof data.metrics==='object'?data.metrics:{}),
+  metrics:Object.assign({totalMessages:0,totalReplies:0,totalHandovers:0,aiErrors:0,deliveryErrors:0,activeChats:0},data.metrics&&typeof data.metrics==='object'?data.metrics:{}),
   recentChats:Array.isArray(data.recentChats)?data.recentChats:[],
   daily:Object.assign({date:'',incoming:0,replies:0,byChat:{}},data.daily&&typeof data.daily==='object'?data.daily:{})
  });
@@ -2545,7 +2622,7 @@ function renderChats(){ $('content').innerHTML='<div class="section-head" style=
 renderChatPicker();$('chatSearch').addEventListener('input',renderChatPicker);$('sendOperator').addEventListener('click',sendOperatorMessage);$('threadPause').addEventListener('click',toggleSelectedPause);$('threadForget').addEventListener('click',forgetSelectedMemory);}
 function renderChatPicker(){var node=$('chatPickerList');if(!node)return;var q=($('chatSearch').value||'').toLowerCase();var list=chatList.filter(function(c){return (c.name+' '+c.phone+' '+c.id).toLowerCase().includes(q)});node.innerHTML=list.length?list.map(function(c){return '<div class="chat-row" data-chat-select="'+esc(c.id)+'" style="'+(selectedChat===c.id?'border-color:rgba(40,167,255,.42);background:rgba(40,167,255,.07)':'')+'"><div class="chat-avatar">'+(c.isGroup?'G':esc((c.name||'?').slice(0,1).toUpperCase()))+'</div><div class="chat-row-main"><div class="chat-name">'+esc(c.name)+'</div><div class="chat-meta">'+esc(c.phone||c.id)+' · '+(c.isGroup?'GROUP':'DIRECT')+'</div></div><span class="tag '+(c.paused?'red':'')+'">'+(c.paused?'PAUSED':'OPEN')+'</span></div>'}).join(''):'<div class="empty">No chats found. Connect WhatsApp and receive a message first.</div>';node.querySelectorAll('[data-chat-select]').forEach(function(row){row.addEventListener('click',function(){selectedChat=row.getAttribute('data-chat-select');renderChatPicker();loadThread(selectedChat)})})}
 async function loadThread(id){if(!id)return;try{var data=await api('/api/chat/'+encodeURIComponent(id),{method:'GET'});var profile=data.profile||{};$('threadTitle').textContent=profile.name||id;$('threadMeta').textContent=(profile.phone||id)+' · '+(profile.paused?'Automated replies paused':'Automated replies active');$('threadPause').disabled=false;$('threadForget').disabled=false;$('threadPause').textContent=profile.paused?'RESUME BOT':'PAUSE BOT';$('operatorMessage').disabled=false;$('sendOperator').disabled=false;var messages=data.messages||[];$('threadMessages').innerHTML=messages.length?messages.map(function(m){return '<div class="bubble '+(m.role==='assistant'?'out':'in')+'">'+esc(m.content)+'<div class="bubble-time">'+esc(prettyDate(m.time))+'</div></div>'}).join(''):'<div class="empty">No stored messages yet.</div>';$('threadMessages').scrollTop=$('threadMessages').scrollHeight}catch(error){$('threadMessages').innerHTML='<div class="empty">'+esc(error.message)+'</div>'}}
-async function sendOperatorMessage(){var text=$('operatorMessage').value.trim();if(!selectedChat||!text)return;try{await api('/api/chats/send',{method:'POST',body:JSON.stringify({chatId:selectedChat,message:text})});$('operatorMessage').value='';await loadThread(selectedChat);toast('Manual reply sent.')}catch(error){toast(error.message)}}
+async function sendOperatorMessage(){var input=$('operatorMessage'),button=$('sendOperator'),text=input.value.trim();if(!selectedChat||!text||button.disabled)return;button.disabled=true;button.textContent='QUEUING…';try{var result=await api('/api/chats/send',{method:'POST',body:JSON.stringify({chatId:selectedChat,message:text})});input.value='';toast(result.queued?'Message queued for WhatsApp delivery.':'Manual reply sent.')}catch(error){toast(error.message)}finally{button.disabled=false;button.textContent='SEND'}}
 async function forgetSelectedMemory(){if(!selectedChat||!confirm('Clear this chat from MJK Assistant local memory? WhatsApp messages are not deleted.'))return;try{await api('/api/chat/'+encodeURIComponent(selectedChat)+'/memory',{method:'DELETE'});await loadThread(selectedChat);toast('Local memory cleared for this chat.')}catch(error){toast(error.message)}}
 async function toggleSelectedPause(){var chat=chatList.find(function(c){return c.id===selectedChat});if(!chat)return;var action=chat.paused?'resume':'pause';try{await api('/api/chats/control',{method:'POST',body:JSON.stringify({id:selectedChat,action:action})});await loadChats();renderChatPicker();await loadThread(selectedChat);toast(action==='pause'?'Automation paused for this chat.':'Automation resumed for this chat.')}catch(error){toast(error.message)}}
 async function renderChatsPage(renderId){await loadChats();if(renderId!==pageRenderSequence)return;renderChats()}
@@ -2569,7 +2646,7 @@ function logsAsText(){var lines=['MJK ASSISTANT SYSTEM LOGS','Exported: '+pretty
 async function copySystemLogs(){try{var text=logsAsText();if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(text)}else{var field=document.createElement('textarea');field.value=text;field.style.position='fixed';field.style.opacity='0';document.body.appendChild(field);field.focus();field.select();var copied=document.execCommand('copy');field.remove();if(!copied)throw new Error('Copy is not supported by this browser. Use Download Logs instead.')}toast('System logs copied. Paste them into ChatGPT.')}catch(error){toast(error.message||'Could not copy logs. Use Download Logs instead.')}}
 function downloadSystemLogs(){var text=logsAsText(),blob=new Blob([text],{type:'text/plain;charset=utf-8'}),url=URL.createObjectURL(blob),anchor=document.createElement('a'),stamp=new Date().toISOString().replace(/[:.]/g,'-');anchor.href=url;anchor.download='mjk-assistant-logs-'+stamp+'.txt';document.body.appendChild(anchor);anchor.click();anchor.remove();setTimeout(function(){URL.revokeObjectURL(url)},1500);toast('Log file downloaded to your device.')}
 async function clearSystemLogs(){if(!confirm('Clear all saved MJK Assistant system logs? This cannot be undone.'))return;try{await api('/api/logs/clear',{method:'POST',body:'{}'});logCache=[];renderLogs([]);toast('System logs cleared.')}catch(error){toast(error.message)}}
-function renderStats(){var m=overview&&overview.metrics||{},d=overview&&overview.daily||{};$('content').innerHTML='<div class="grid stats-grid">'+statCard('Messages received',m.totalMessages||0,'Lifetime inbound')+statCard('Replies delivered',m.totalReplies||0,'Lifetime outbound')+statCard('Human handovers',m.totalHandovers||0,'Escalated to MJK')+statCard('AI errors',m.aiErrors||0,'Gemini / response errors')+'</div><div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Today · Africa/Harare</div><span class="tag blue">'+esc(d.date||'No activity yet')+'</span></div><div class="metric-line"><span>Incoming messages</span><strong>'+esc(d.incoming||0)+'</strong></div><div class="metric-line"><span>Replies</span><strong>'+esc(d.replies||0)+'</strong></div><div class="metric-line"><span>Active contacts today</span><strong>'+esc(Object.keys(d.byChat||{}).length)+'</strong></div><div class="divider"></div><div class="panel-title" style="margin-bottom:12px">Top contacts today</div>'+(Object.entries(d.byChat||{}).sort(function(a,b){return b[1]-a[1]}).slice(0,10).map(function(row){var profile=(overview.recentChats||[]).find(function(c){return c.id===row[0]})||{};return '<div class="metric-line"><span>'+esc(profile.name||row[0])+'</span><strong>'+esc(row[1])+'</strong></div>'}).join('')||'<div class="empty">No new conversations today.</div>')+'</div><div class="panel panel-pad"><div class="panel-title">Runtime health</div><div class="metric-line"><span>Node process uptime</span><strong>'+esc(duration(overview.uptimeSeconds))+'</strong></div><div class="metric-line"><span>WhatsApp status</span><strong>'+esc(overview.whatsapp.status)+'</strong></div><div class="metric-line"><span>AI model</span><strong>Gemini 3.8 Flash</strong></div><div class="metric-line"><span>Node version</span><strong>'+esc((overview.runtime&&overview.runtime.nodeVersion)||'—')+'</strong></div><div class="metric-line"><span>Memory (RSS)</span><strong>'+esc((overview.runtime&&overview.runtime.memoryRssMB)||0)+' MB</strong></div><div class="metric-line"><span>Chrome available</span><strong>'+((overview.runtime&&overview.runtime.browserAvailable)?'YES':'NO')+'</strong></div><div class="metric-line"><span>Knowledge entries</span><strong>'+esc(overview.knowledgeCount)+'</strong></div><div class="metric-line"><span>Active contacts (30 days)</span><strong>'+esc(m.activeChats||0)+'</strong></div><div class="notice" style="margin-top:18px">The dashboard metrics are operational counters, not a business-performance guarantee. The AI can still make mistakes; verify important answers.</div></div></div>'}
+function renderStats(){var m=overview&&overview.metrics||{},d=overview&&overview.daily||{};$('content').innerHTML='<div class="grid stats-grid">'+statCard('Messages received',m.totalMessages||0,'Lifetime inbound')+statCard('Replies delivered',m.totalReplies||0,'Lifetime outbound')+statCard('Human handovers',m.totalHandovers||0,'Escalated to MJK')+statCard('AI errors',m.aiErrors||0,'Gemini generation failures')+statCard('Delivery errors',m.deliveryErrors||0,'WhatsApp send failures')+'</div><div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Today · Africa/Harare</div><span class="tag blue">'+esc(d.date||'No activity yet')+'</span></div><div class="metric-line"><span>Incoming messages</span><strong>'+esc(d.incoming||0)+'</strong></div><div class="metric-line"><span>Replies</span><strong>'+esc(d.replies||0)+'</strong></div><div class="metric-line"><span>Active contacts today</span><strong>'+esc(Object.keys(d.byChat||{}).length)+'</strong></div><div class="divider"></div><div class="panel-title" style="margin-bottom:12px">Top contacts today</div>'+(Object.entries(d.byChat||{}).sort(function(a,b){return b[1]-a[1]}).slice(0,10).map(function(row){var profile=(overview.recentChats||[]).find(function(c){return c.id===row[0]})||{};return '<div class="metric-line"><span>'+esc(profile.name||row[0])+'</span><strong>'+esc(row[1])+'</strong></div>'}).join('')||'<div class="empty">No new conversations today.</div>')+'</div><div class="panel panel-pad"><div class="panel-title">Runtime health</div><div class="metric-line"><span>Node process uptime</span><strong>'+esc(duration(overview.uptimeSeconds))+'</strong></div><div class="metric-line"><span>WhatsApp status</span><strong>'+esc(overview.whatsapp.status)+'</strong></div><div class="metric-line"><span>AI model</span><strong>Gemini 3.8 Flash</strong></div><div class="metric-line"><span>Node version</span><strong>'+esc((overview.runtime&&overview.runtime.nodeVersion)||'—')+'</strong></div><div class="metric-line"><span>Memory (RSS)</span><strong>'+esc((overview.runtime&&overview.runtime.memoryRssMB)||0)+' MB</strong></div><div class="metric-line"><span>Chrome available</span><strong>'+((overview.runtime&&overview.runtime.browserAvailable)?'YES':'NO')+'</strong></div><div class="metric-line"><span>Knowledge entries</span><strong>'+esc(overview.knowledgeCount)+'</strong></div><div class="metric-line"><span>Active contacts (30 days)</span><strong>'+esc(m.activeChats||0)+'</strong></div><div class="notice" style="margin-top:18px">The dashboard metrics are operational counters, not a business-performance guarantee. The AI can still make mistakes; verify important answers.</div></div></div>'}
 async function renderPage(){
  var renderId=++pageRenderSequence;
  var content=$('content');

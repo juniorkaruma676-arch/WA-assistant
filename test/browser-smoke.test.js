@@ -85,6 +85,8 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
         // real dashboard controls and their response handling.
         if (requestPath === '/api/whatsapp/connect' || requestPath === '/api/whatsapp/pair-code') {
           await request.respond({ status: 202, contentType: 'application/json', body: JSON.stringify({ ok: true, starting: true }) });
+        } else if (requestPath === '/api/chats/send') {
+          await request.respond({ status: 202, contentType: 'application/json', body: JSON.stringify({ ok: true, queued: true, operationId: 'ci-manual-send' }) });
         } else if (requestPath === '/api/gemini/test') {
           await request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, httpStatus: 200, modelUsed: 'gemini-3.8-flash', latencyMs: 18 }) });
         } else {
@@ -173,6 +175,27 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
       assert.ok(afterRefresh.trim(), route.path + ' failed after hard refresh.');
       assert.ok(!afterRefresh.includes('Opening your private control room'), route.path + ' stuck after hard refresh.');
     }
+
+    // Manual replies must acknowledge queueing immediately instead of waiting on WhatsApp Web.
+    const seedChat = await page.evaluate(async () => {
+      const response = await fetch('/api/chats/control', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: '447700900123@c.us', action: 'pause' })
+      });
+      return response.status;
+    });
+    assert.equal(seedChat, 200, 'A local chat must be available for the manual-send UI test.');
+    await page.goto(baseUrl + '/chats', { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('.chat-row[data-chat-select="447700900123@c.us"]', { visible: true });
+    await page.click('.chat-row[data-chat-select="447700900123@c.us"]');
+    await page.waitForSelector('#operatorMessage:not(:disabled)', { visible: true });
+    await page.type('#operatorMessage', 'CI manual send queue smoke test');
+    await page.click('#sendOperator');
+    await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('Message queued for WhatsApp delivery.'));
+    assert.equal(await page.$eval('#operatorMessage', node => node.value), '', 'Queued manual message should clear the composer.');
+    assert.equal(await page.$eval('#sendOperator', node => node.disabled), false, 'Manual send button should recover after acknowledgement.');
 
     // Teach Bot must render the owner-only marker, save a lesson and show success.
     await page.goto(baseUrl + '/teach', { waitUntil: 'domcontentloaded' });
