@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { clearStaleChromiumProfileLocks } = require('../src/util/chromium-profile-locks');
+const { clearStaleChromiumProfileLocks, resetLocalAuthProfile } = require('../src/util/chromium-profile-locks');
 
 function makeProfile() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mjk-chrome-profile-'));
@@ -91,5 +91,81 @@ test('returns cleanly when there is no singleton lock', () => {
     assert.equal(fs.existsSync(path.join(profile, 'Default', 'Preferences')), true);
   } finally {
     fs.rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+
+test('explicit LocalAuth reset removes only the selected WhatsApp session', () => {
+  const authRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mjk-auth-reset-'));
+  try {
+    const target = path.join(authRoot, 'session-mjk-assistant');
+    const other = path.join(authRoot, 'session-other-client');
+    fs.mkdirSync(path.join(target, 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(target, 'Default', 'Preferences'), '{"old":true}');
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, 'keep.txt'), 'other profile');
+    fs.writeFileSync(path.join(authRoot, 'settings.json'), '{"keep":true}');
+
+    const result = resetLocalAuthProfile(authRoot, 'mjk-assistant', { hostname: 'current-host' });
+
+    assert.equal(result.status, 'reset');
+    assert.equal(result.removed, true);
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.readFileSync(path.join(other, 'keep.txt'), 'utf8'), 'other profile');
+    assert.equal(fs.readFileSync(path.join(authRoot, 'settings.json'), 'utf8'), '{"keep":true}');
+  } finally {
+    fs.rmSync(authRoot, { recursive: true, force: true });
+  }
+});
+
+test('explicit LocalAuth reset refuses to remove a profile with a live Chromium owner', () => {
+  const authRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mjk-auth-active-'));
+  try {
+    const target = path.join(authRoot, 'session-mjk-assistant');
+    fs.mkdirSync(path.join(target, 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(target, 'Default', 'Preferences'), '{"keep":true}');
+    fs.symlinkSync('current-host-415', path.join(target, 'SingletonLock'));
+
+    assert.throws(
+      () => resetLocalAuthProfile(authRoot, 'mjk-assistant', {
+        hostname: 'current-host',
+        isPidAlive: pid => pid === 415
+      }),
+      error => error && error.code === 'WHATSAPP_PROFILE_IN_USE'
+    );
+    assert.equal(fs.existsSync(path.join(target, 'Default', 'Preferences')), true);
+    assert.equal(fs.lstatSync(path.join(target, 'SingletonLock')).isSymbolicLink(), true);
+  } finally {
+    fs.rmSync(authRoot, { recursive: true, force: true });
+  }
+});
+
+test('explicit LocalAuth reset refuses an unrecognised Chromium lock format', () => {
+  const authRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mjk-auth-unknown-'));
+  try {
+    const target = path.join(authRoot, 'session-mjk-assistant');
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, 'SingletonLock'), 'unknown-format');
+
+    assert.throws(
+      () => resetLocalAuthProfile(authRoot, 'mjk-assistant', { hostname: 'current-host' }),
+      error => error && error.code === 'WHATSAPP_PROFILE_LOCK_UNVERIFIED'
+    );
+    assert.equal(fs.existsSync(target), true);
+    assert.equal(fs.readFileSync(path.join(target, 'SingletonLock'), 'utf8'), 'unknown-format');
+  } finally {
+    fs.rmSync(authRoot, { recursive: true, force: true });
+  }
+});
+
+test('explicit LocalAuth reset is idempotent when no previous profile exists', () => {
+  const authRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mjk-auth-empty-'));
+  try {
+    const result = resetLocalAuthProfile(authRoot, 'mjk-assistant', { hostname: 'current-host' });
+    assert.equal(result.status, 'already-clean');
+    assert.equal(result.removed, false);
+    assert.deepEqual(fs.readdirSync(authRoot), []);
+  } finally {
+    fs.rmSync(authRoot, { recursive: true, force: true });
   }
 });
