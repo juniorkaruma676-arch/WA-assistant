@@ -4,22 +4,28 @@ function digits(value) {
   return String(value || '').replace(/[^0-9]/g, '');
 }
 
-function phoneFromJid(value) {
+function phoneFromJid(value, allowPlainNumber = false) {
   if (typeof value !== 'string') return '';
   const input = value.trim();
-  if (/^\+?\d{7,15}$/.test(input)) return digits(input);
   const suffix = '@c.us';
   if (input.toLowerCase().endsWith(suffix)) {
     const number = input.slice(0, -suffix.length);
     if (/^\+?\d{7,15}$/.test(number)) return digits(number);
+    return '';
   }
+  // Only explicit phone fields may provide a bare digit string. Never infer a
+  // phone number from a WhatsApp sender/account identifier.
+  if (allowPlainNumber && /^\+?\d{7,15}$/.test(input)) return digits(input);
   return '';
 }
 
 function serializedId(value) {
   if (typeof value === 'string') return value;
-  if (value && typeof value === 'object') return String(value._serialized || value.user || '');
-  return '';
+  if (!value || typeof value !== 'object') return '';
+  if (value._serialized) return String(value._serialized);
+  const user = String(value.user || '');
+  const server = String(value.server || '');
+  return user && server ? user + '@' + server : user;
 }
 
 function extractInboundMetadata(message, knownProfile = {}) {
@@ -35,11 +41,11 @@ function extractInboundMetadata(message, knownProfile = {}) {
   // WhatsApp LIDs are opaque account identifiers, not phone numbers. Do not
   // accidentally display or compare their numeric portion as a phone number.
   const numberCandidates = [
-    phoneFromJid(sender.number),
-    phoneFromJid(sender.phoneNumber),
+    phoneFromJid(sender.number, true),
+    phoneFromJid(sender.phoneNumber, true),
     phoneFromJid(senderAddress),
     phoneFromJid(senderId),
-    phoneFromJid(knownProfile.phone)
+    phoneFromJid(knownProfile.phone, true)
   ];
   const senderNumber = numberCandidates.find(Boolean) || '';
 
@@ -54,7 +60,7 @@ function extractInboundMetadata(message, knownProfile = {}) {
     sender.name,
     sender.shortName,
     knownProfile.name,
-    senderNumber || (senderId.endsWith('@lid') ? '' : senderId.split('@')[0]),
+    senderNumber || (/@(?:c\\.us)$/.test(senderId) ? senderId.split('@')[0] : ''),
     'Unknown contact'
   ].find(value => typeof value === 'string' && value.trim());
 
