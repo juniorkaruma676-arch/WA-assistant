@@ -911,7 +911,7 @@ function getWhatsAppSnapshot() {
     pairingCodeExpiresAt: waPairingCodeIssuedAt ? waPairingCodeIssuedAt + PAIRING_CODE_REFRESH_GUARD_MS : 0,
     qrRefreshPending: waQrRefreshPending,
     readyPending: ['authenticated', 'recovering'].includes(waStatus),
-    pairingCode: waPairingCode,
+    pairingCode: waPairingCode && (!waPairingCodeIssuedAt || waPairingCodeIssuedAt + PAIRING_CODE_REFRESH_GUARD_MS > Date.now()) ? waPairingCode : '',
     pairingPhone: waPairingPhone,
     account: waAccount,
     lastError: waLastError,
