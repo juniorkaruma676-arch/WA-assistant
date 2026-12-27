@@ -340,7 +340,7 @@ try {
 }
 
 const APP_NAME = 'MJK ASSISTANT';
-const APP_VERSION = '1.3.3';
+const APP_VERSION = '1.3.4';;
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '.mjk-data'));
@@ -363,6 +363,7 @@ const MAX_REPLY_MEMORY = 10;
 const WHATSAPP_START_TIMEOUT_MS = 120000;
 const WHATSAPP_INIT_TIMEOUT_MS = 90000;
 const WHATSAPP_READY_TIMEOUT_MS = 120000;
+const WHATSAPP_PROTOCOL_TIMEOUT_MS = 20000;
 const QR_REFRESH_WINDOW_MS = 60000;
 const QR_REFRESH_AT_MS = 40000;
 const QR_REFRESH_GUARD_MS = 15000;
@@ -408,7 +409,7 @@ const DEFAULT_STATE = {
     dailyDigestHour: 19,
     notificationsEnabled: true
   },
-  metrics: { totalMessages: 0, totalReplies: 0, totalHandovers: 0, aiErrors: 0 },
+  metrics: { totalMessages: 0, totalReplies: 0, totalHandovers: 0, aiErrors: 0, deliveryErrors: 0 },
   daily: { date: '', incoming: 0, replies: 0, byChat: {} },
   dailyDigestSent: '',
   dailyDigestAttempted: '',
@@ -1184,7 +1185,7 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
             '--disable-renderer-backgrounding', '--renderer-process-limit=1'
           ],
           timeout: 60000,
-          protocolTimeout: 120000
+          protocolTimeout: WHATSAPP_PROTOCOL_TIMEOUT_MS
         },
         // There is one controlled browser on this service. Disabling takeover
         // also avoids a legacy WAWebSocketModel call on WhatsApp's /login route.
@@ -1326,7 +1327,12 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
         }
       });
       client.on('message', message => {
-        if (waClient === client) queueIncomingMessage(message);
+        if (waClient !== client) return;
+        const from = String(message && message.from || '');
+        const kind = from.endsWith('@g.us') ? 'group' : from.endsWith('@lid') ? 'lid' : 'direct';
+        const messageId = message && message.id && (message.id._serialized || message.id.id) || 'unidentified';
+        addLog('info', 'WhatsApp inbound message event received.', 'kind=' + kind + '; messageId=' + String(messageId).slice(0, 100));
+        queueIncomingMessage(message);
       });
 
       // Do not let an unresponsive browser leave the dashboard stuck on STARTING forever.
@@ -1920,22 +1926,45 @@ function allowedToReply(chatId,isGroup){
  return evaluateChatPolicy({paused:Boolean(profile&&profile.paused),excluded:state.settings.excludeChats.includes(chatId),allowListConfigured:state.settings.allowChats.length>0,allowed:state.settings.allowChats.includes(chatId),isGroup:Boolean(isGroup),replyInGroups:Boolean(state.settings.replyInGroups),botEnabled:Boolean(state.settings.botEnabled)}).allowed;
 }
 function replyDelay() {
-  if (state.settings.replySpeed === 'ultra') return 350 + Math.floor(Math.random() * 350);
-  if (state.settings.replySpeed === 'fast') return 650 + Math.floor(Math.random() * 450);
-  return 1100 + Math.floor(Math.random() * 800);
+  // Keep a tiny anti-burst buffer without making normal replies feel delayed.
+  if (state.settings.replySpeed === 'ultra') return Math.floor(Math.random() * 80);
+  if (state.settings.replySpeed === 'fast') return 80 + Math.floor(Math.random() * 120);
+  return 150 + Math.floor(Math.random() * 200);
 }
 function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 async function sendWhatsAppMessage(chatId, text, options = {}) {
   const destination = trimText(chatId, 180);
   const body = trimText(text, 5500);
   if (!destination || !body) throw new Error('WhatsApp message destination and body are required.');
+  const enqueuedAt = Date.now();
   return whatsappOutboundQueue.run(async () => {
     const client = waClient;
     if (!client || waStatus !== 'connected') throw new Error('WhatsApp is not connected.');
     const waitMs = Number(options.delayMs || 0);
-    if (waitMs > 0) await delay(Math.max(0, Math.min(5000, waitMs)));
+    if (waitMs > 0) await delay(Math.max(0, Math.min(1000, waitMs)));
     if (client !== waClient || waStatus !== 'connected') throw new Error('WhatsApp disconnected before this queued message could be sent.');
-    return client.sendMessage(destination, body);
+    const startedAt = Date.now();
+    try {
+      const result = await client.sendMessage(destination, body);
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs > 5000) addLog('warning', 'WhatsApp outbound send was slower than expected.', 'elapsedMs=' + elapsedMs + '; queueWaitMs=' + (startedAt - enqueuedAt));
+      return result;
+    } catch (error) {
+      addLog('error', 'WhatsApp outbound send failed.', 'elapsedMs=' + (Date.now() - startedAt) + '; queueWaitMs=' + (startedAt - enqueuedAt) + '; ' + trimText(error && error.message || error, 450));
+      throw error;
+    }
+  });
+}
+function recordDeliveryFailure(chatId, stage, error, operationId = '') {
+  state.metrics.deliveryErrors = Number(state.metrics.deliveryErrors || 0) + 1;
+  saveStateSoon();
+  const detail = trimText(error && error.message || error || 'Unknown WhatsApp delivery error.', 350);
+  addLog('error', 'WhatsApp message delivery failed during ' + stage + '.', detail);
+  broadcast('send-status', {
+    operationId,
+    chatId,
+    status: 'failed',
+    error: detail
   });
 }
 async function sendOwnerNotice(text) {
@@ -2087,23 +2116,33 @@ async function processIncomingMessage(message) {
   if (await handleSpecialCommand(message, chatId, profile, senderNumber, owner)) return;
   if (!allowedToReply(chatId, isGroup)) return;
   if (!owner && spamIsCoolingDown(chatId)) return;
+  let response;
   try {
-    const response = await generateReply(chatId, profile, body);
-    await sendBotReply(chatId, response, profile);
+    response = await generateReply(chatId, profile, body);
   } catch (error) {
     if (error && error.code === 'DUPLICATE_REPLY_BLOCKED') {
       addLog('safety', 'Repeated AI reply blocked for ' + (profile.name || chatId) + '. No message was sent.');
       return;
     }
-    state.metrics.aiErrors += 1;
+    state.metrics.aiErrors = Number(state.metrics.aiErrors || 0) + 1;
     saveStateSoon();
-    addLog('error', 'AI reply failed for ' + (profile.name || chatId) + ': ' + error.message);
-    if (waClient && waStatus === 'connected') {
-      const fallback = process.env.GEMINI_API_KEY
-        ? 'My AI engine is having a technical moment. Give me a little space and try that message again.'
-        : 'The AI brain is not connected yet. MJK needs to add the Gemini API key in the dashboard settings before I can answer properly.';
-      try { await sendBotReply(chatId, fallback, profile); } catch (sendError) { addLog('error', 'Fallback reply failed: ' + sendError.message); }
+    addLog('error', 'Gemini response generation failed for ' + (profile.name || chatId) + '.', trimText(error && error.message || error, 400));
+    // A single short service notice is sent only when generation failed.
+    const fallback = process.env.GEMINI_API_KEY
+      ? 'I could not reach my AI service just now. Please try again shortly.'
+      : 'The AI service is not configured yet. Please contact the administrator.';
+    try {
+      await sendBotReply(chatId, fallback, profile);
+    } catch (sendError) {
+      recordDeliveryFailure(chatId, 'AI error notice', sendError);
     }
+    return;
+  }
+
+  try {
+    await sendBotReply(chatId, response, profile);
+  } catch (error) {
+    recordDeliveryFailure(chatId, 'AI reply', error);
   }
 }
 function queueIncomingMessage(message) {
@@ -2183,13 +2222,32 @@ app.delete('/api/chat/:id/memory', requireDashboard, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/chats/send',requireDashboard,rateLimit({windowMs:10000,max:8,keyPrefix:'manual-send'}),async(req,res)=>{
+app.post('/api/chats/send', requireDashboard, rateLimit({ windowMs: 10000, max: 8, keyPrefix: 'manual-send' }), (req, res) => {
   const chatId = trimText(req.body && req.body.chatId, 180);
   const body = stripEmoji(trimText(req.body && req.body.message, 5500));
-  if (!chatId || !/@(c\.us|g\.us|lid)$/.test(chatId) || !body) return res.status(400).json({ ok: false, error: 'Choose a chat and enter a message.' });
-  if (!waClient || waStatus !== 'connected') return res.status(503).json({ ok: false, error: 'WhatsApp is not connected.' });
-  try {
-    await sendWhatsAppMessage(chatId, body);
+  if (!chatId || !/@(c\.us|g\.us|lid)$/.test(chatId) || !body) {
+    return res.status(400).json({ ok: false, error: 'Choose a chat and enter a message.' });
+  }
+  if (!waClient || waStatus !== 'connected') {
+    return res.status(503).json({ ok: false, error: 'WhatsApp is not connected.' });
+  }
+  if (whatsappOutboundQueue.pending >= 40) {
+    return res.status(503).json({ ok: false, error: 'WhatsApp is busy sending earlier messages. Try again shortly.' });
+  }
+
+  // Do not hold the mobile dashboard request open while Puppeteer sends.
+  // Queue the send immediately, then report its completion over the event stream.
+  const operationId = crypto.randomUUID();
+  const queuedAt = new Date().toISOString();
+  const sendPromise = sendWhatsAppMessage(chatId, body);
+  res.status(202).json({
+    ok: true,
+    queued: true,
+    operationId,
+    queuePosition: whatsappOutboundQueue.pending
+  });
+
+  sendPromise.then(() => {
     const profile = getProfile(chatId, '', '', chatId.endsWith('@g.us'));
     appendConversation(chatId, 'assistant', body);
     profile.lastOutboundAt = new Date().toISOString();
@@ -2197,10 +2255,12 @@ app.post('/api/chats/send',requireDashboard,rateLimit({windowMs:10000,max:8,keyP
     state.metrics.totalReplies += 1;
     updateDailyReply();
     saveStateSoon();
-    addLog('operator', 'Manual dashboard reply sent to ' + (profile.name || chatId) + '.');
+    addLog('operator', 'Manual dashboard message accepted by WhatsApp transport for ' + (profile.name || chatId) + '.', 'operationId=' + operationId + '; queuedAt=' + queuedAt);
     broadcast('reply', { chatId, name: profile.name || chatId, text: body, time: profile.lastOutboundAt });
-    res.json({ ok: true });
-  } catch (error) { res.status(500).json({ ok: false, error: error.message }); }
+    broadcast('send-status', { operationId, chatId, status: 'accepted' });
+  }).catch(error => {
+    recordDeliveryFailure(chatId, 'manual dashboard message', error, operationId);
+  });
 });
 
 function dailyReportText() {
