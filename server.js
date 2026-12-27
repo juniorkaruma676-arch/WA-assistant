@@ -883,7 +883,7 @@ app.get('/api/events', requireDashboard, (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no');
   res.write('event: ready\ndata: {"ok":true}\n\n');
   liveDashboardClients.add(res);
-  const heartbeat = setInterval(() => { try { res.write(': heartbeat\n\n'); } catch (_) { clearInterval(heartbeat); } }, 25000);
+  const heartbeat = setInterval(() => { try { res.write(': heartbeat\n\n'); } catch (_) { clearInterval(heartbeat); } }, 10000);
   req.on('close', () => { clearInterval(heartbeat); liveDashboardClients.delete(res); });
 });
 
