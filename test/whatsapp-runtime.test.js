@@ -216,3 +216,28 @@ test('incoming WhatsApp event receipt is logged before message processing', () =
   assert.match(server, /WhatsApp inbound message event received/);
   assert.match(server, /queueIncomingMessage\(message\)/);
 });
+
+
+test('LID JID objects preserve the opaque server and do not leak the user as a phone number', () => {
+  const result = extractInboundMetadata({
+    from: '51020554051771@lid',
+    body: 'Hello',
+    _data: {
+      sender: {
+        id: { user: '51020554051771', server: 'lid' }
+      }
+    }
+  });
+  assert.equal(result.senderId, '51020554051771@lid');
+  assert.equal(result.senderNumber, '');
+  assert.equal(result.name, 'Unknown contact');
+});
+
+test('bare sender IDs are never treated as phone numbers without explicit phone metadata', () => {
+  const result = extractInboundMetadata({
+    from: '12345678901234@lid',
+    _data: { sender: { id: { user: '12345678901234' } } }
+  });
+  assert.equal(result.senderNumber, '');
+  assert.equal(result.name, 'Unknown contact');
+});
