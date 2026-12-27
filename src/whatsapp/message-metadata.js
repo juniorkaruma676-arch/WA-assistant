@@ -4,24 +4,40 @@ function digits(value) {
   return String(value || '').replace(/[^0-9]/g, '');
 }
 
+function phoneFromJid(value) {
+  if (typeof value !== 'string') return '';
+  const input = value.trim();
+  if (/^\\+?\\d{7,15}$/.test(input)) return digits(input);
+  const match = input.match(/^(\\d{7,15})@c\\.us$/i);
+  return match ? match[1] : '';
+}
+
+function serializedId(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') return String(value._serialized || value.user || '');
+  return '';
+}
+
 function extractInboundMetadata(message, knownProfile = {}) {
   const source = message && typeof message === 'object' ? message : {};
   const data = source._data && typeof source._data === 'object' ? source._data : {};
   const chatId = String(source.from || data.from || '');
   const isGroup = chatId.endsWith('@g.us');
   const sender = data.sender && typeof data.sender === 'object' ? data.sender : {};
-  const author = String(source.author || data.author || '');
-  const senderId = isGroup ? author : chatId;
-  const senderUser = sender.id && typeof sender.id === 'object'
-    ? sender.id.user || sender.id._serialized
-    : '';
-  const senderNumber = digits(
-    sender.number ||
-    sender.phoneNumber ||
-    senderUser ||
-    senderId.split('@')[0] ||
-    knownProfile.phone
-  );
+  const author = serializedId(source.author || data.author || '');
+  const senderAddress = serializedId(sender.id);
+  const senderId = isGroup ? author : (senderAddress || chatId);
+
+  // WhatsApp LIDs are opaque account identifiers, not phone numbers. Do not
+  // accidentally display or compare their numeric portion as a phone number.
+  const numberCandidates = [
+    phoneFromJid(sender.number),
+    phoneFromJid(sender.phoneNumber),
+    phoneFromJid(senderAddress),
+    phoneFromJid(senderId),
+    phoneFromJid(knownProfile.phone)
+  ];
+  const senderNumber = numberCandidates.find(Boolean) || '';
 
   const groupName = data.groupName || data.chatName ||
     (data.chat && typeof data.chat === 'object' ? data.chat.name : '') ||
@@ -34,14 +50,14 @@ function extractInboundMetadata(message, knownProfile = {}) {
     sender.name,
     sender.shortName,
     knownProfile.name,
-    senderNumber || senderId.split('@')[0],
+    senderNumber || (senderId.endsWith('@lid') ? '' : senderId.split('@')[0]),
     'Unknown contact'
   ].find(value => typeof value === 'string' && value.trim());
+
   const name = String(isGroup ? groupName : (contactName || 'Unknown contact'))
-    .replace(/[\r\n<>]/g, '')
+    .replace(/[\\r\\n<>]/g, '')
     .slice(0, 80);
 
   return { chatId, isGroup, senderId, senderNumber, name };
 }
-
 module.exports = { extractInboundMetadata };
