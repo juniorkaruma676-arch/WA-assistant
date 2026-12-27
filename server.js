@@ -919,7 +919,7 @@ function getWhatsAppSnapshot() {
     libraryVersion: WA_COMPATIBILITY.version,
     libraryCompatible: WA_COMPATIBILITY.ready,
     libraryError: WA_COMPATIBILITY.ready ? '' : WA_COMPATIBILITY.error,
-    sessionSaved: fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'))
+    sessionSaved: fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant')) && ['authenticated', 'recovering', 'connected'].includes(waStatus)
   };
 }
 async function overviewPayload() {
