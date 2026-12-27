@@ -1337,15 +1337,51 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       if (waStartupTimer.unref) waStartupTimer.unref();
 
       let initTimer;
+      let browserDiagnosticsTimer;
+      const initializePromise = client.initialize();
+      // Attach diagnostics as soon as whatsapp-web.js exposes its Puppeteer page.
+      // These events identify whether a timeout is Chrome startup, WhatsApp page
+      // JavaScript, or failed outbound requests without logging query tokens.
+      browserDiagnosticsTimer = setInterval(() => {
+        const page = client && client.pupPage;
+        if (!page || page.__mjkDiagnosticsAttached) return;
+        page.__mjkDiagnosticsAttached = true;
+        page.on('pageerror', error => {
+          if (waClient === client) addLog('error', 'WhatsApp Web page JavaScript error.', String(error && (error.stack || error.message) || error).slice(0, 500));
+        });
+        page.on('console', message => {
+          if (waClient === client && message.type() === 'error') {
+            addLog('warning', 'WhatsApp Web browser console error.', String(message.text() || '').slice(0, 350));
+          }
+        });
+        page.on('requestfailed', request => {
+          if (waClient !== client) return;
+          let host = 'unknown host';
+          try { host = new URL(request.url()).host; } catch (_) {}
+          const failure = request.failure();
+          addLog('warning', 'WhatsApp Web network request failed.', host + ' — ' + String(failure && failure.errorText || 'request failed').slice(0, 180));
+        });
+        page.on('domcontentloaded', () => {
+          if (waClient === client) addLog('info', 'WhatsApp Web document loaded.', String(page.url() || '').split('?')[0].slice(0, 180));
+        });
+        addLog('info', 'WhatsApp browser page diagnostics attached.');
+      }, 250);
+      if (browserDiagnosticsTimer.unref) browserDiagnosticsTimer.unref();
       try {
         await Promise.race([
-          client.initialize(),
+          initializePromise,
           new Promise((_, reject) => {
-            initTimer = setTimeout(() => reject(new Error('Puppeteer initialize() did not finish within 90 seconds. Check Render memory, Chrome dependencies and outbound network access.')), WHATSAPP_INIT_TIMEOUT_MS);
+            initTimer = setTimeout(() => {
+              const page = client && client.pupPage;
+              let pageState = 'Puppeteer page not exposed by whatsapp-web.js.';
+              try { if (page) pageState = 'Page URL: ' + String(page.url() || 'blank').split('?')[0] + '; closed: ' + page.isClosed(); } catch (_) {}
+              reject(new Error('Puppeteer initialize() did not finish within ' + Math.round(WHATSAPP_INIT_TIMEOUT_MS / 1000) + ' seconds. ' + pageState));
+            }, WHATSAPP_INIT_TIMEOUT_MS);
           })
         ]);
       } finally {
         if (initTimer) clearTimeout(initTimer);
+        if (browserDiagnosticsTimer) clearInterval(browserDiagnosticsTimer);
       }
       addLog('info', 'Puppeteer initialize() returned. Waiting for WhatsApp QR/authentication event.');
       return { ok: true, status: waStatus };
@@ -1360,7 +1396,27 @@ async function startWhatsApp(reason = 'dashboard', requestedPairingPhone = '') {
       qrDataUrl = '';
       setWhatsAppStatus('error', error.message || 'WhatsApp startup failed.');
       addLog('error', 'WhatsApp browser startup failed.', error.stack || error.message || String(error));
-      if (!intentionalDisconnect && !/auth_failure/i.test(error.message || '')) planReconnect(error.message);
+      const savedProfilePath = path.join(AUTH_DIR, 'session-mjk-assistant');
+      const shouldFallBackToFreshQr =
+        reason === 'saved-session-restore' &&
+        fs.existsSync(savedProfilePath) &&
+        !intentionalDisconnect &&
+        !/auth_failure/i.test(error.message || '');
+      if (shouldFallBackToFreshQr) {
+        addLog(
+          'warning',
+          'Saved WhatsApp restore did not initialise; switching to a fresh unlinked QR profile.',
+          'The old login profile will be backed up, not deleted. MJK will now request a new QR.'
+        );
+        setTimeout(() => {
+          startFreshWhatsAppQr().catch(freshError => {
+            addLog('error', 'Fresh QR fallback after restore failure also failed.', freshError.stack || freshError.message || String(freshError));
+            planReconnect(freshError.message || 'Fresh QR fallback failed.');
+          });
+        }, 1200).unref();
+      } else if (!intentionalDisconnect && !/auth_failure/i.test(error.message || '')) {
+        planReconnect(error.message);
+      }
       throw error;
     } finally {
       waInitPromise = null;
@@ -1443,10 +1499,20 @@ async function startFreshWhatsAppQr() {
   if (waClient) await stopWhatsApp(false);
   await waCleanupPromise.catch(() => {});
 
+  // CONNECT is explicitly a fresh-link action. Keep the previous LocalAuth
+  // profile as a recoverable backup, but never let it suppress the new QR.
+  // This avoids silently treating an old/stale login as an already-linked bot.
+  let previousProfileBackup = '';
   if (hadSavedSession && fs.existsSync(savedSessionDir)) {
-    addLog('info', 'Saved WhatsApp login profile retained during reconnect.', 'No WhatsApp authentication data was deleted. MJK will restore a valid saved session, or request a fresh QR if WhatsApp requires relinking.');
+    previousProfileBackup = path.join(AUTH_DIR, 'session-mjk-assistant.backup-' + Date.now());
+    fs.renameSync(savedSessionDir, previousProfileBackup);
+    addLog(
+      'warning',
+      'Previous WhatsApp login profile safely backed up before fresh linking.',
+      'Backup folder: ' + path.basename(previousProfileBackup) + '. No WhatsApp authentication data was deleted.'
+    );
   } else {
-    addLog('info', 'No saved WhatsApp login profile exists; starting a fresh QR link.');
+    addLog('info', 'No previous WhatsApp login profile exists; starting a fresh QR link.');
   }
 
   waClient = null;
@@ -2131,9 +2197,17 @@ setInterval(async () => {
   } catch (error) { addLog('error', 'Daily report scheduler error: ' + error.message); }
 }, 60000).unref();
 
-// Session restoration: LocalAuth only works when DATA_DIR is on durable storage.
-if (fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'))) {
-  setTimeout(() => startWhatsApp('saved-session-restore').catch(() => {}), 2500).unref();
+// Start the WhatsApp bridge on every server boot. A saved LocalAuth profile
+// is restored when present; a genuinely new installation immediately enters
+// the QR state instead of waiting for the dashboard's CONNECT button.
+const whatsappProfileExistsAtBoot = fs.existsSync(path.join(AUTH_DIR, 'session-mjk-assistant'));
+if (process.env.NODE_ENV !== 'test') {
+  setTimeout(() => {
+    const bootReason = whatsappProfileExistsAtBoot ? 'saved-session-restore' : 'fresh-default-start';
+    startWhatsApp(bootReason).catch(error => {
+      console.error('[MJK] WhatsApp automatic boot start failed:', error.message || String(error));
+    });
+  }, 2500).unref();
 }
 
 const server = http.createServer(app);
