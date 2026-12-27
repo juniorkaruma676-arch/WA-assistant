@@ -129,6 +129,7 @@ class Client extends EventEmitter {
     const { state, saveCreds } = await baileys.useMultiFileAuthState(this.authStrategy.sessionPath);
     const socket = makeWASocket({
       auth: state,
+      autoConnect: false,
       logger: pino({ level: 'silent' }),
       browser: ['MJK Assistant', 'Chrome', '1.4.0'],
       markOnlineOnConnect: true,
@@ -153,50 +154,15 @@ class Client extends EventEmitter {
 
     socket.ev.on('connection.update', update => {
       if (this.intentionalClose || socket !== this.socket) return;
-      if (update.qr && !this.pairWithPhoneNumber) this.emit('qr', update.qr);
-      if (update.connection === 'open') {
-        const rawId = String(socket.user?.id || '');
-        const user = rawId.split('@')[0].split(':')[0].replace(/\D/g, '');
-        this.info = { wid: { user } };
-        this.emitAuthenticated();
-        this.emit('ready');
-      }
-      if (update.connection === 'close') {
-        const error = update.lastDisconnect?.error;
-        const statusCode = Number(error?.output?.statusCode || error?.data?.statusCode || 0);
-        const reason = statusCode === 401 ? 'LOGOUT' : 'CONNECTION_CLOSED_' + (statusCode || 'UNKNOWN');
-        this.socket = null;
-        if (statusCode === 401) this.emit('auth_failure', 'WhatsApp logged this linked device out. A new QR link is required.');
-        this.emit('disconnected', reason);
-      }
-    });
-
-    socket.ev.on('messages.upsert', event => {
-      if (this.intentionalClose || socket !== this.socket) return;
-      if (!event || !Array.isArray(event.messages)) return;
-      if (!['notify', 'append'].includes(event.type)) return;
-      for (const raw of event.messages) {
-        const id = String(raw?.key?.id || '');
-        if (id) this.rememberMessage(id, raw?.message);
-        const normalized = normalizeInboundMessage(raw);
-        if (normalized.from && normalized.id.id && normalized.body && !normalized.fromMe) {
-          this.emit('message', normalized);
-        }
-      }
-    });
-
-    if (this.pairWithPhoneNumber?.phoneNumber) {
-      const phone = String(this.pairWithPhoneNumber.phoneNumber).replace(/\D/g, '');
-      setTimeout(async () => {
-        if (this.intentionalClose || socket !== this.socket || this.pairingRequested || !phone) return;
-        this.pairingRequested = true;
-        try {
-          const code = await socket.requestPairingCode(phone);
-          if (!this.intentionalClose && socket === this.socket && code) this.emit('code', String(code));
-        } catch (error) {
-          this.emit('error', error);
-        }
-      }, 1200).unref?.();
+      if (update.qr) {
+    
+    // Attach every listener before starting the socket. connect() resolves only
+    // after WhatsApp login, so do not await it here: QR/auth events drive status.
+    const connecting = socket.connect();
+    if (connecting && typeof connecting.catch === 'function') {
+      connecting.catch(error => {
+        if (!this.intentionalClose && socket === this.socket) this.emit('error', error);
+      });
     }
   }
 
