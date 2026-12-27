@@ -23,7 +23,10 @@ function extractInboundMetadata(message, knownProfile = {}) {
     knownProfile.phone
   );
 
-  const nameCandidates = [
+  const groupName = data.groupName || data.chatName ||
+    (data.chat && typeof data.chat === 'object' ? data.chat.name : '') ||
+    knownProfile.name || 'WhatsApp group';
+  const contactName = [
     data.notifyName,
     data.pushName,
     data.pushname,
@@ -31,10 +34,10 @@ function extractInboundMetadata(message, knownProfile = {}) {
     sender.name,
     sender.shortName,
     knownProfile.name,
-    isGroup ? 'Group member' : senderNumber || senderId.split('@')[0],
+    senderNumber || senderId.split('@')[0],
     'Unknown contact'
-  ];
-  const name = String(nameCandidates.find(value => typeof value === 'string' && value.trim()) || 'Unknown contact')
+  ].find(value => typeof value === 'string' && value.trim());
+  const name = String(isGroup ? groupName : (contactName || 'Unknown contact'))
     .replace(/[\r\n<>]/g, '')
     .slice(0, 80);
 
