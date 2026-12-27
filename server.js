@@ -591,8 +591,12 @@ function scheduleQrAutoRefresh(client) {
     catch (error) {
       clearQrRefreshGuardTimer();
       waQrRefreshPending = false;
-      addLog('warning', 'Automatic QR refresh request failed.', error.message);
+      addLog('error', 'Automatic QR refresh request failed; restarting the WhatsApp linking browser.', error.stack || error.message || String(error));
       broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
+      restartWhatsAppLinkSession(client, '', 'WhatsApp rejected or could not run its automatic QR refresh request.').catch(recoveryError => {
+        addLog('error', 'Automatic QR refresh recovery failed.', recoveryError.stack || recoveryError.message || String(recoveryError));
+        planReconnect(recoveryError.message || 'Automatic QR refresh recovery failed.');
+      });
     }
   }, QR_REFRESH_AT_MS);
   if (waQrRefreshTimer.unref) waQrRefreshTimer.unref();
@@ -1399,8 +1403,13 @@ app.post('/api/whatsapp/refresh-qr', requireDashboard, async (req, res) => {
   } catch (error) {
     clearQrRefreshGuardTimer();
     waQrRefreshPending = false;
-    addLog('error', 'Manual QR refresh failed.', error.stack || error.message);
-    res.status(500).json({ ok: false, error: 'Could not refresh this QR: ' + error.message });
+    addLog('error', 'Manual QR refresh failed; beginning controlled recovery.', error.stack || error.message);
+    const failedClient = waClient;
+    restartWhatsAppLinkSession(failedClient, '', 'Manual QR refresh request failed.').catch(recoveryError => {
+      addLog('error', 'Manual QR recovery failed.', recoveryError.stack || recoveryError.message || String(recoveryError));
+      planReconnect(recoveryError.message || 'Manual QR recovery failed.');
+    });
+    res.status(202).json({ ok: true, recovering: true, message: 'The QR refresh request failed. MJK is restarting the linking browser while preserving the saved WhatsApp profile.' });
   }
 });
 
