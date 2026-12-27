@@ -11,7 +11,7 @@
  * - Admin login, API routes, settings, teaching, chat controls, reports and logs
  *
  * Runtime-generated data is stored below DATA_DIR (default: .mjk-data).
- * That folder is NOT another source file. It holds WhatsApp's browser profile,
+ * That folder is NOT another source file. It holds WhatsApp's linked-device credentials,
  * app state, taught knowledge, and conversation memory. Back it up securely.
  *
  * Optional environment variables: GEMINI_API_KEY, DASHBOARD_PASSWORD,
@@ -232,11 +232,11 @@ function restartWhatsAppLinkSession(expectedClient, pairingPhone, reason) {
       await Promise.race([
         pendingInit.catch(() => {}),
         new Promise((_, reject) => {
-          timeoutId = setTimeout(() => reject(new Error('The previous WhatsApp browser did not release initialization. The saved login profile was preserved.')), 15000);
+          timeoutId = setTimeout(() => reject(new Error('The previous WhatsApp socket did not release initialization. The saved credentials were preserved.')), 15000);
         })
       ]).finally(() => clearTimeout(timeoutId));
     }
-    if (waInitPromise) throw new Error('Previous WhatsApp initialization is still running; refusing to start a second browser.');
+    if (waInitPromise) throw new Error('Previous WhatsApp initialization is still running; refusing to start a second WhatsApp socket.');
     if (waClient) await stopWhatsApp(false);
     await waCleanupPromise.catch(() => {});
     waClient = null;
@@ -261,7 +261,7 @@ function restartWhatsAppLinkSession(expectedClient, pairingPhone, reason) {
 async function requestWhatsAppQrRefresh(client) {
   if (!client || client !== waClient) throw new Error('The active WhatsApp connection is not available. Start a new QR connection instead.');
   // Baileys receives QR updates from the WhatsApp socket. Recreate only the
-  // unlinked socket, preserving the auth directory and avoiding browser/CDP work.
+  // unlinked socket, preserving the auth directory and without browser or CDP work.
   await restartWhatsAppLinkSession(client, '', 'A fresh WhatsApp QR was requested.');
   return true;
 }
@@ -277,7 +277,7 @@ function scheduleQrAutoRefresh(client) {
     catch (error) {
       clearQrRefreshGuardTimer();
       waQrRefreshPending = false;
-      addLog('error', 'Automatic QR refresh request failed; restarting the WhatsApp linking browser.', error.stack || error.message || String(error));
+      addLog('error', 'Automatic QR refresh request failed; restarting the WhatsApp linking socket.', error.stack || error.message || String(error));
       broadcast('state', { whatsapp: getWhatsAppSnapshot(), settings: safeSettings() });
       restartWhatsAppLinkSession(client, '', 'WhatsApp rejected or could not run its automatic QR refresh request.').catch(recoveryError => {
         addLog('error', 'Automatic QR refresh recovery failed.', recoveryError.stack || recoveryError.message || String(recoveryError));
@@ -304,7 +304,7 @@ function scheduleReadyWatchdog(client) {
   clearWhatsAppReadyTimer();
   waReadyTimer = setTimeout(async () => {
     if (client !== waClient || !['authenticated', 'recovering'].includes(waStatus) || intentionalDisconnect) return;
-    const message = 'WhatsApp authenticated, but the client did not reach READY within 120 seconds. MJK will safely restart the browser and reuse the LocalAuth session if the host filesystem has retained it.';
+    const message = 'WhatsApp authenticated, but the client did not reach READY within 120 seconds. MJK will safely restart the socket and reuse the saved linked-device credentials if the host filesystem has retained them.';
     waClient = null;
     setWhatsAppStatus('error', message);
     addLog('error', 'WhatsApp READY watchdog expired after authentication.', message);
@@ -1815,8 +1815,7 @@ function queueIncomingMessage(message) {
 
 app.get('/api/chats', requireDashboard, (req, res) => {
   // Serve the local conversation index immediately. Never call waClient.getChats()
-  // from an HTTP request: that remote browser evaluation can take minutes and
-  // starve the same Puppeteer session used for incoming and outgoing messages.
+  // from an HTTP request: remote socket calls must never block the local inbox API.
   const chats = buildChatList(state.chatProfiles, state.settings, MAX_CONTACTS);
   res.setHeader('Cache-Control', 'no-store');
   res.json({
@@ -1895,7 +1894,7 @@ app.post('/api/chats/send', requireDashboard, rateLimit({ windowMs: 10000, max: 
     return res.status(503).json({ ok: false, error: 'WhatsApp is busy sending earlier messages. Try again shortly.' });
   }
 
-  // Do not hold the mobile dashboard request open while Puppeteer sends.
+  // Do not hold the mobile dashboard request open while WhatsApp sends.
   // Queue the send immediately, then report its completion over the event stream.
   const operationId = crypto.randomUUID();
   const queuedAt = new Date().toISOString();
@@ -1942,8 +1941,8 @@ setInterval(async () => {
     if (state.dailyDigestSent === today || state.dailyDigestAttempted === today) return;
     if (!ownerChatId() || waStatus !== 'connected') return;
 
-    // Mark the attempt before sending. Puppeteer sendMessage timeouts can have
-    // ambiguous delivery state; retrying every minute could duplicate a report.
+    // Mark the attempt before sending. A network timeout can have ambiguous
+    // delivery state; retrying every minute could duplicate a report.
     state.dailyDigestAttempted = today;
     saveStateSoon();
     const sent = await sendOwnerNotice(dailyReportText());
