@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { createSerialTaskQueue } = require('../src/util/serial-task-queue');
 const { buildChatList } = require('../src/whatsapp/chat-list');
 const { extractInboundMetadata } = require('../src/whatsapp/message-metadata');
@@ -89,4 +91,32 @@ test('group event metadata uses author identity and preserves group name if pres
   assert.equal(result.isGroup, true);
   assert.equal(result.senderNumber, '447700900321');
   assert.equal(result.name, 'Group Sender');
+});
+
+test('dashboard chat listing never calls WhatsApp Web getChats', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const start = server.indexOf("app.get('/api/chats'");
+  const end = server.indexOf("app.post('/api/chats/control'", start);
+  assert.ok(start >= 0 && end > start, 'The chat-list API route must exist.');
+  const route = server.slice(start, end);
+  assert.match(route, /buildChatList\(state\.chatProfiles/);
+  assert.doesNotMatch(route, /await\s+waClient\.getChats\s*\(/);
+});
+
+test('incoming WhatsApp handler avoids Puppeteer-backed chat/contact lookups', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const start = server.indexOf('async function processIncomingMessage');
+  const end = server.indexOf('function queueIncomingMessage', start);
+  assert.ok(start >= 0 && end > start, 'The incoming-message handler must exist.');
+  const handler = server.slice(start, end);
+  assert.match(handler, /extractInboundMetadata\(message/);
+  assert.doesNotMatch(handler, /message\.getChat\s*\(/);
+  assert.doesNotMatch(handler, /message\.getContact\s*\(/);
+});
+
+test('all app WhatsApp sends route through the single outbound queue', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.equal((server.match(/client\.sendMessage\(destination, body\)/g) || []).length, 1);
+  assert.doesNotMatch(server, /waClient\.sendMessage\s*\(/);
+  assert.match(server, /whatsappOutboundQueue\.run\(async \(\) =>/);
 });
