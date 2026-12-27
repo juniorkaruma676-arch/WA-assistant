@@ -32,6 +32,8 @@ const http = require('node:http');
 const express = require('express');
 const QRCode = require('qrcode');
 const os = require('node:os');
+const { evaluateChatPolicy } = require('./src/policy/chat-policy');
+const { isEligibleInboundMessage, rememberMessageId } = require('./src/policy/message-guard');
 let puppeteer = null;
 try { puppeteer = require('puppeteer'); } catch (_) { /* Report a clear diagnostic when WhatsApp is requested. */ }
 
@@ -334,13 +336,17 @@ try {
 }
 
 const APP_NAME = 'MJK ASSISTANT';
-const APP_VERSION = '1.2.7';
+const APP_VERSION = '1.3.0';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '.mjk-data'));
 const AUTH_DIR = path.join(DATA_DIR, 'whatsapp-auth');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
+const APP_TIMEZONE = process.env.APP_TIMEZONE || 'Africa/Harare';
+const DEFAULT_COUNTRY_CODE = String(process.env.DEFAULT_COUNTRY_CODE || '263').replace(/[^0-9]/g, '') || '263';
+const GEMINI_KEY_FILE = path.join(DATA_DIR, 'gemini-api-key.enc');
 const MAX_LOGS = 350;
 const MAX_KNOWLEDGE = 500;
 const MAX_CONTACTS = 500;
@@ -356,6 +362,26 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
+
+function configEncryptionSecret(){const secret=process.env.CONFIG_ENCRYPTION_KEY||process.env.SESSION_SECRET||process.env.DASHBOARD_PASSWORD;if(!secret)throw new Error('Configure CONFIG_ENCRYPTION_KEY, SESSION_SECRET or DASHBOARD_PASSWORD.');return String(secret)}
+function encryptionKeyFromSalt(salt){return crypto.scryptSync(configEncryptionSecret(),salt,32)}
+function saveEncryptedGeminiKey(value){
+ const salt=crypto.randomBytes(16),iv=crypto.randomBytes(12),cipher=crypto.createCipheriv('aes-256-gcm',encryptionKeyFromSalt(salt),iv);
+ const ciphertext=Buffer.concat([cipher.update(String(value),'utf8'),cipher.final()]);
+ const data={version:1,algorithm:'aes-256-gcm',salt:salt.toString('base64'),iv:iv.toString('base64'),tag:cipher.getAuthTag().toString('base64'),ciphertext:ciphertext.toString('base64')};
+ const tmp=GEMINI_KEY_FILE+'.tmp';fs.writeFileSync(tmp,JSON.stringify(data),{mode:0o600});fs.renameSync(tmp,GEMINI_KEY_FILE);
+}
+function readEncryptedGeminiKey(){
+ if(!fs.existsSync(GEMINI_KEY_FILE))return '';
+ const p=JSON.parse(fs.readFileSync(GEMINI_KEY_FILE,'utf8'));
+ if(!p||p.version!==1||p.algorithm!=='aes-256-gcm')throw new Error('Unsupported encrypted config.');
+ const salt=Buffer.from(p.salt,'base64'),iv=Buffer.from(p.iv,'base64'),tag=Buffer.from(p.tag,'base64'),data=Buffer.from(p.ciphertext,'base64');
+ if(salt.length!==16||iv.length!==12||tag.length!==16||!data.length)throw new Error('Incomplete encrypted config.');
+ const d=crypto.createDecipheriv('aes-256-gcm',encryptionKeyFromSalt(salt),iv);d.setAuthTag(tag);
+ return Buffer.concat([d.update(data),d.final()]).toString('utf8');
+}
+try{const key=readEncryptedGeminiKey();if(key)process.env.GEMINI_API_KEY=key}catch(_){console.error('[MJK] Could not decrypt saved Gemini override; host secret remains active.')}
+
 
 const DEFAULT_STATE = {
   version: 1,
@@ -599,7 +625,7 @@ function addLog(level, message, details) {
 
 function getHarareParts(date = new Date()) {
   const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Africa/Harare', year: 'numeric', month: '2-digit', day: '2-digit',
+    timeZone: APP_TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
   }).formatToParts(date);
   const result = {};
@@ -633,8 +659,18 @@ function safeJson(value) { return JSON.parse(JSON.stringify(value)); }
 // Dashboard credential is independent of the WhatsApp owner number.
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_REFRESH_WINDOW_MS = 15 * 24 * 60 * 60 * 1000;
-const loginAttempts = new Map();
-const liveDashboardClients = new Set();
+const loginAttempts=new Map();
+const requestRateBuckets=new Map();
+function rateLimit({windowMs=60000,max=10,keyPrefix='api'}={}){
+ return (req,res,next)=>{
+  const now=Date.now(),key=keyPrefix+':'+String(req.ip||req.socket.remoteAddress||'unknown');let b=requestRateBuckets.get(key);
+  if(!b||now-b.startedAt>=windowMs){b={startedAt:now,count:0};requestRateBuckets.set(key,b)}b.count++;
+  if(requestRateBuckets.size>3000)for(const [k,v] of requestRateBuckets)if(now-v.startedAt>windowMs*2)requestRateBuckets.delete(k);
+  if(b.count>max){const retry=Math.max(1,Math.ceil((windowMs-(now-b.startedAt))/1000));res.setHeader('Retry-After',String(retry));return res.status(429).json({ok:false,error:'Too many requests. Wait '+retry+' seconds and try again.'})}
+  next();
+ };
+}
+const liveDashboardClients=new Set();
 function dashboardSessionKey() {
   const credential = process.env.DASHBOARD_PASSWORD
     ? 'env:' + process.env.DASHBOARD_PASSWORD
@@ -707,23 +743,22 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
-app.use((req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  res.setHeader('Cache-Control', 'no-store');
-  next();
+app.use((req,res,next)=>{
+ res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('X-Frame-Options','DENY');
+ res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');res.setHeader('Permissions-Policy','camera=(), microphone=(), geolocation=()');res.setHeader('Cache-Control','no-store');
+ res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
+ if(req.secure||req.headers['x-forwarded-proto']==='https')res.setHeader('Strict-Transport-Security','max-age=31536000; includeSubDomains');
+ if(!['GET','HEAD','OPTIONS'].includes(String(req.method).toUpperCase())){
+  const origin=req.headers.origin,site=String(req.headers['sec-fetch-site']||'').toLowerCase();
+  if(origin){try{const u=new URL(origin),scheme=req.headers['x-forwarded-proto']?String(req.headers['x-forwarded-proto']).split(',')[0].trim()+':':req.protocol+':';if(u.host!==req.get('host')||u.protocol!==scheme)return res.status(403).json({ok:false,error:'Cross-origin request blocked.'})}catch(_){return res.status(403).json({ok:false,error:'Invalid request origin.'})}}
+  else if(site==='cross-site')return res.status(403).json({ok:false,error:'Cross-site request blocked.'});
+ }
+ next();
 });
 
-app.get('/health', (req, res) => res.json({
-  ok: true,
-  app: APP_NAME,
-  version: APP_VERSION,
-  uptimeSeconds: Math.floor(process.uptime()),
-  whatsappLibrary: { version: WA_COMPATIBILITY.version, compatible: WA_COMPATIBILITY.ready }
-}));
-app.get('/', (req, res) => res.type('html').send(DASHBOARD_HTML));
+app.get(['/health','/healthz'],(req,res)=>res.json({ok:true,app:APP_NAME,version:APP_VERSION,uptimeSeconds:Math.floor(process.uptime()),whatsappLibrary:{version:WA_COMPATIBILITY.version,compatible:WA_COMPATIBILITY.ready}}));
+app.get('/',(req,res)=>res.redirect(302,'/dashboard'));
+app.get(['/login','/dashboard','/chats','/teach','/controls','/settings','/logs','/statistics'],(req,res)=>res.type('html').send(DASHBOARD_HTML));
 app.get('/api/auth/check', (req, res) => {
   const session = readDashboardSession(req);
   refreshSessionCookieIfNeeded(req, res, session);
@@ -801,6 +836,8 @@ async function overviewPayload() {
   return {
     app: APP_NAME,
     version: APP_VERSION,
+    timezone: APP_TIMEZONE,
+    sessionStorage: { configuredDataDir:Boolean(process.env.DATA_DIR), durabilityVerified:false, path:DATA_DIR },
     uptimeSeconds: Math.floor(process.uptime()),
     settings: safeSettings(),
     whatsapp: getWhatsAppSnapshot(),
@@ -829,7 +866,7 @@ app.get('/api/overview', requireDashboard, async (req, res) => {
   catch (error) { addLog('error', 'Dashboard overview failed.', error.stack || error.message); res.status(500).json({ ok: false, error: 'Dashboard overview could not be loaded.' }); }
 });
 app.get('/api/logs', requireDashboard, (req, res) => res.json({ logs: state.logs.slice(-MAX_LOGS).reverse() }));
-app.post('/api/logs/clear', requireDashboard, (req, res) => { state.logs = []; saveStateNow(); broadcast('logs-cleared', { cleared: true }); res.json({ ok: true, logs: [] }); });
+app.post('/api/logs/clear',requireDashboard,(req,res)=>{state.logs=[];saveStateNow();addLog('security','Logs cleared by administrator');broadcast('logs-cleared',{cleared:true});res.json({ok:true,logs:state.logs.slice().reverse()})});
 app.get('/api/knowledge', requireDashboard, (req, res) => res.json({ knowledge: state.knowledge.slice().reverse().map(k => ({ id: k.id, question: k.question, answer: k.answer, createdAt: k.createdAt })) }));
 
 function validateSettings(input) {
@@ -862,30 +899,32 @@ app.patch('/api/settings', requireDashboard, (req, res) => {
   } catch (error) { res.status(400).json({ ok: false, error: error.message }); }
 });
 
-function saveGeminiKeyToEnvFile(key) {
-  const envPath = path.join(__dirname, '.env');
-  let contents = '';
-  try { if (fs.existsSync(envPath)) contents = fs.readFileSync(envPath, 'utf8'); } catch (_) {}
-  const line = 'GEMINI_API_KEY=' + key.replace(/[\r\n]/g, '');
-  const pattern = /^\s*GEMINI_API_KEY\s*=.*$/m;
-  if (pattern.test(contents)) contents = contents.replace(pattern, line);
-  else contents = (contents.trim() ? contents.trimEnd() + '\n' : '') + line + '\n';
-  fs.writeFileSync(envPath, contents, { mode: 0o600 });
+app.post('/api/settings/gemini-key',requireDashboard,rateLimit({windowMs:60000,max:4,keyPrefix:'gemini-key'}),(req,res)=>{
+ const key=trimText(req.body&&req.body.apiKey,400);if(key.length<15||/paste_here|your_api_key|replace_me/i.test(key))return res.status(400).json({ok:false,error:'That does not look like a valid Gemini API key.'});
+ try{saveEncryptedGeminiKey(key)}catch(_){return res.status(500).json({ok:false,error:'Could not encrypt Gemini key. Check DATA_DIR permissions and configure a stable CONFIG_ENCRYPTION_KEY.'})}
+ process.env.GEMINI_API_KEY=key;geminiClient=null;addLog('security','Gemini API key updated and encrypted at rest. The key value was not logged.');
+ res.json({ok:true,configured:true,note:'Gemini key saved encrypted and applied immediately. Keep DATA_DIR and CONFIG_ENCRYPTION_KEY stable across restarts.'});
+});
+function geminiStatusCode(error){for(const v of [error&&error.status,error&&error.statusCode,error&&error.response&&error.response.status]){const n=Number(v);if(Number.isInteger(n)&&n>=400&&n<=599)return n}return 0}
+function geminiUserError(error,status){
+ if(status===400)return 'Gemini rejected the request. Check model ID and request configuration.';
+ if(status===401||status===403)return 'Gemini authentication or permissions failed. Verify API key and API access.';
+ if(status===429)return 'Gemini quota or rate limit exceeded. Check project quota and billing limits.';
+ if(status===503)return 'Gemini is temporarily unavailable. Retry shortly.';
+ return trimText(error&&error.message?error.message:'Gemini connection failed.',240);
 }
-app.post('/api/settings/gemini-key', requireDashboard, (req, res) => {
-  const key = trimText(req.body && req.body.apiKey, 400);
-  if (key.length < 15 || /paste_here|your_api_key|replace_me/i.test(key)) return res.status(400).json({ ok: false, error: 'That does not look like a valid Gemini API key.' });
-  try { saveGeminiKeyToEnvFile(key); } catch (error) {
-    return res.status(500).json({ ok: false, error: 'Could not write .env on this host. Add GEMINI_API_KEY in your host Secrets/Environment settings instead.' });
-  }
-  process.env.GEMINI_API_KEY = key;
-  geminiClient = null;
-  addLog('security', 'Gemini API key updated from the protected dashboard. The key value was not logged.');
-  res.json({ ok: true, configured: true, note: 'Key saved. On hosted deployments, also add GEMINI_API_KEY as a deployment secret so it survives rebuilds.' });
+app.post('/api/gemini/test',requireDashboard,rateLimit({windowMs:60000,max:5,keyPrefix:'gemini-test'}),async(req,res)=>{
+ const started=Date.now();
+ try{const ai=await getGeminiClient();const response=await ai.models.generateContent({model:GEMINI_MODEL,contents:'Reply with the single word OK.',config:{maxOutputTokens:8}});
+  const output=typeof response.text==='function'?response.text():response.text;if(!String(output||'').trim())throw new Error('Gemini returned an empty test response.');
+  res.json({ok:true,httpStatus:200,modelUsed:GEMINI_MODEL,latencyMs:Date.now()-started});
+ }catch(error){const status=geminiStatusCode(error),safe=geminiUserError(error,status);addLog('error','Gemini connection test failed.','Model: '+GEMINI_MODEL+'; HTTP: '+(status||'unknown')+'; '+safe);
+  res.status(status===429?429:502).json({ok:false,httpStatus:status,modelUsed:GEMINI_MODEL,latencyMs:Date.now()-started,error:safe})}
 });
 
 let waClient = null;
 let waInitPromise = null;
+let waFreshConnectPromise = null;
 let waCleanupPromise = Promise.resolve();
 const waCleanupByClient = new WeakMap();
 let waStatus = 'disconnected';
@@ -1290,22 +1329,16 @@ async function startFreshWhatsAppQr() {
   return startWhatsApp('dashboard-connect');
 }
 
-app.post('/api/whatsapp/connect', requireDashboard, (req, res) => {
-  if (waStatus === 'connected' && waClient) {
-    return res.json({ ok: true, whatsapp: getWhatsAppSnapshot() });
-  }
-
-  addLog('info', 'Dashboard requested a fresh WhatsApp QR connection.');
-  setWhatsAppStatus('starting', 'Preparing a clean WhatsApp QR session.');
-  startFreshWhatsAppQr().catch(error => {
-    setWhatsAppStatus('error', error.message || 'Could not prepare a fresh WhatsApp QR session.');
-    addLog('error', 'Fresh WhatsApp QR startup failed.', error.stack || error.message || String(error));
-    console.error('[MJK] Fresh WhatsApp QR startup failed:', error.message);
-  });
-
-  return res.status(202).json({ ok: true, starting: true, freshQrRequested: true, whatsapp: getWhatsAppSnapshot() });
+app.post('/api/whatsapp/connect',requireDashboard,(req,res)=>{
+ if(waStatus==='connected'&&waClient)return res.json({ok:true,whatsapp:getWhatsAppSnapshot()});
+ if(waFreshConnectPromise)return res.status(202).json({ok:true,starting:true,alreadyStarting:true,whatsapp:getWhatsAppSnapshot()});
+ if(waClient&&!['disconnected','error','auth_failure'].includes(waStatus))return res.status(202).json({ok:true,starting:true,alreadyActive:true,whatsapp:getWhatsAppSnapshot()});
+ addLog('info','Dashboard requested a fresh WhatsApp QR connection.');setWhatsAppStatus('starting','Preparing a clean WhatsApp QR session.');
+ const request=startFreshWhatsAppQr();waFreshConnectPromise=request;
+ request.catch(error=>{setWhatsAppStatus('error',error.message||'Could not prepare a fresh WhatsApp QR session.');addLog('error','Fresh WhatsApp QR startup failed.',error.stack||error.message||String(error));console.error('[MJK] Fresh WhatsApp QR startup failed:',error.message)}).finally(()=>{if(waFreshConnectPromise===request)waFreshConnectPromise=null});
+ return res.status(202).json({ok:true,starting:true,freshQrRequested:true,whatsapp:getWhatsAppSnapshot()});
 });
-app.post('/api/whatsapp/pair-code', requireDashboard, async (req, res) => {
+app.post('/api/whatsapp/pair-code',requireDashboard,rateLimit({windowMs:60000,max:4,keyPrefix:'pairing'}),async(req,res)=>{
   if (waStatus === 'connected') return res.json({ ok: true, whatsapp: getWhatsAppSnapshot() });
   const phoneNumber = normalizeNumber(req.body && req.body.phoneNumber);
   if (phoneNumber.length < 7 || phoneNumber.length > 15) {
@@ -1517,6 +1550,16 @@ async function getGeminiClient() {
   }
   return geminiClient;
 }
+async function generateGeminiContentWithFallback(ai,prompt){
+ const models=Array.from(new Set([GEMINI_MODEL,GEMINI_FALLBACK_MODEL].filter(Boolean)));let lastError=null;
+ for(let i=0;i<models.length;i++){const model=models[i];for(let attempt=0;attempt<3;attempt++){
+  try{return {result:await ai.models.generateContent({model,contents:prompt,config:{maxOutputTokens:1200}}),model}}
+  catch(error){lastError=error;const status=geminiStatusCode(error);if(status!==429&&status!==503)throw error;if(attempt<2){await delay(500*(2**attempt));continue}
+   if(i+1<models.length)addLog('warning','Primary Gemini model unavailable after retries; switching to fallback.','Primary: '+model+'; fallback: '+models[i+1]+'; HTTP: '+status);
+  }
+ }}
+ throw lastError||new Error('Gemini generation failed.');
+}
 async function callGemini(prompt, useSearch = false) {
   const ai = await getGeminiClient();
   // Current, high-impact queries can use Gemini's Google Search grounding.
@@ -1549,12 +1592,9 @@ async function callGemini(prompt, useSearch = false) {
       addLog('warning', 'Gemini Google Search grounding unavailable; falling back to standard generation: ' + error.message.slice(0, 180));
     }
   }
-  const result = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: prompt,
-    config: { maxOutputTokens: 1200 }
-  });
-  let output = result && result.text;
+  const generated=await generateGeminiContentWithFallback(ai,prompt);
+  const result=generated.result;
+  let output=result&&result.text;
   if (typeof output === 'function') output = output.call(result);
   if (!output && result && result.candidates && result.candidates[0]) {
     const parts = result.candidates[0].content && result.candidates[0].content.parts;
@@ -1632,14 +1672,9 @@ function spamIsCoolingDown(chatId) {
   spamTrackers.set(chatId, bucket);
   return false;
 }
-function allowedToReply(chatId, isGroup) {
-  if (!state.settings.botEnabled) return false;
-  if (isGroup && !state.settings.replyInGroups) return false;
-  if (state.settings.excludeChats.includes(chatId)) return false;
-  if (state.settings.allowChats.length && !state.settings.allowChats.includes(chatId)) return false;
-  const profile = state.chatProfiles[chatId];
-  if (profile && profile.paused) return false;
-  return true;
+function allowedToReply(chatId,isGroup){
+ const profile=state.chatProfiles[chatId];
+ return evaluateChatPolicy({paused:Boolean(profile&&profile.paused),excluded:state.settings.excludeChats.includes(chatId),allowListConfigured:state.settings.allowChats.length>0,allowed:state.settings.allowChats.includes(chatId),isGroup:Boolean(isGroup),replyInGroups:Boolean(state.settings.replyInGroups),botEnabled:Boolean(state.settings.botEnabled)}).allowed;
 }
 function replyDelay() {
   if (state.settings.replySpeed === 'ultra') return 350 + Math.floor(Math.random() * 350);
@@ -1754,15 +1789,10 @@ async function handleSpecialCommand(message, chatId, profile, senderNumber, isOw
 }
 
 async function processIncomingMessage(message) {
-  if (!message || message.fromMe || message.isStatus) return;
-  const body = trimText(message.body, 2500);
-  if (!body) return; // text-only v1; media is not downloaded or stored
+  const body=trimText(message&&message.body,2500);
+  if(!isEligibleInboundMessage(message,body))return; // block self, status, broadcast, newsletter and channel messages
   const messageId = message.id && (message.id._serialized || message.id.id) ? (message.id._serialized || message.id.id) : '';
-  if (messageId && processedMessageIds.has(messageId)) return;
-  if (messageId) {
-    processedMessageIds.add(messageId);
-    if (processedMessageIds.size > 2500) processedMessageIds.delete(processedMessageIds.values().next().value);
-  }
+  if(messageId&&rememberMessageId(messageId,processedMessageIds,2500))return;
   const chatId = String(message.from || '');
   if (!chatId || chatId === 'status@broadcast') return;
   let chat = null; let contact = null;
@@ -1901,7 +1931,7 @@ app.delete('/api/chat/:id/memory', requireDashboard, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/chats/send', requireDashboard, async (req, res) => {
+app.post('/api/chats/send',requireDashboard,rateLimit({windowMs:10000,max:8,keyPrefix:'manual-send'}),async(req,res)=>{
   const chatId = trimText(req.body && req.body.chatId, 180);
   const body = stripEmoji(trimText(req.body && req.body.message, 5500));
   if (!chatId || !/@(c\.us|g\.us|lid)$/.test(chatId) || !body) return res.status(400).json({ ok: false, error: 'Choose a chat and enter a message.' });
@@ -2042,6 +2072,13 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 @media(max-width:1050px){.hero-orbit{min-height:310px}.orbit-track{width:300px;margin-left:-150px}.orbit-track-two{width:325px;margin-left:-162px}.orbit-track-three{width:270px;margin-left:-135px}}
 @media(max-width:760px){.hero-orbit{height:270px;min-height:270px;right:0;bottom:0;opacity:.82}.globe{width:158px;height:158px}.orbit-track{width:248px;height:105px;margin-left:-124px;margin-top:-52px}.orbit-track-two{width:270px;height:90px;margin-left:-135px;margin-top:-45px}.orbit-track-three{width:220px;height:135px;margin-left:-110px;margin-top:-67px}.orbit-label{font-size:7px;padding:5px 7px}.log-tools input{flex-basis:100%}}
 @media(prefers-reduced-motion:reduce){.orbit-track,.orbit-aura,.content>.panel,.content>.grid{animation:none!important}}
+.content>.panel,.content>.grid{animation:contentEnter .16s ease both}
+@keyframes contentEnter{from{opacity:0;transform:translate3d(0,4px,0)}to{opacity:1;transform:translate3d(0,0,0)}}
+.tag,.pill-row .tag{white-space:nowrap;flex-shrink:0}
+.field select,.log-tools select{appearance:none;-webkit-appearance:none;padding-right:38px;background-repeat:no-repeat;background-position:right 13px center;background-size:12px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2393a9bf' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E")}
+.field select:focus,.log-tools select:focus{outline:2px solid rgba(40,167,255,.65);outline-offset:2px}
+.toast{color:#f6fbff;background:#12283a;border:1px solid rgba(117,210,255,.55);box-shadow:0 14px 40px rgba(0,0,0,.55),0 0 20px rgba(40,167,255,.15);font-weight:750}
+@media(prefers-reduced-motion:reduce){.content>.panel,.content>.grid{animation:none!important}}
 </style>
 </head>
 <body>
@@ -2069,7 +2106,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
       <button class="nav-btn" data-page="logs"><span class="nav-ico">≡</span>System Logs</button>
       <button class="nav-btn" data-page="stats"><span class="nav-ico">▥</span>Statistics</button>
     </nav>
-    <div class="side-bottom"><div class="owner-chip"><div class="owner-avatar">MJK</div><div><div style="font-size:11px;font-weight:850">Junior / Owner</div><div class="small muted">Administrator</div></div></div><button class="nav-btn" id="logoutButton" style="margin-top:13px;padding-left:8px"><span class="nav-ico">↪</span>Lock dashboard</button></div>
+    <div class="side-bottom"><div class="owner-chip"><div class="owner-avatar">MJK</div><div><div style="font-size:11px;font-weight:850">Junior / Owner</div><div class="small muted">Administrator</div></div></div><button class="nav-btn" id="logoutButton" style="margin-top:13px;padding-left:8px"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"></rect><path d="M8 10V7a4 4 0 0 1 8 0v3"></path></svg></span>Lock dashboard</button></div>
   </aside>
   <main class="main">
     <header class="topbar">
@@ -2080,46 +2117,50 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
   </main>
   <nav class="bottom-nav" id="bottomNav"><button class="active" data-page="dashboard"><span>◈</span>Home</button><button data-page="chats"><span>▤</span>Chats</button><button data-page="teach"><span>＋</span>Teach</button><button data-page="controls"><span>⌘</span>Controls</button><button data-page="settings"><span>⚙</span>Settings</button></nav>
 </div>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script>
 (function(){
 'use strict';
 var $=function(id){return document.getElementById(id)};
-var currentPage='dashboard',overview=null,chatList=[],selectedChat='',toastTimer=null,eventSource=null,allowSound=false,ambientFrame=0,ambientConnected=false,logCache=[];
+var currentPage='dashboard',overview=null,chatList=[],selectedChat='',toastTimer=null,eventSource=null,allowSound=false,ambientFrame=0,ambientConnected=false,logCache=[],pendingRoute='',botToggleBusy=false;
+var pageRoutes={dashboard:'/dashboard',chats:'/chats',teach:'/teach',controls:'/controls',settings:'/settings',logs:'/logs',stats:'/statistics'};
+function pageFromPath(pathname){return Object.keys(pageRoutes).find(function(p){return pageRoutes[p]===pathname})||'dashboard'}
+function pathForPage(page){return pageRoutes[page]||pageRoutes.dashboard}
 var pageTitles={dashboard:'Command dashboard',chats:'Live conversations',teach:'Teach the brain',controls:'Chat access control',settings:'System settings',logs:'System logs',stats:'Performance analytics'};
 function esc(value){return String(value==null?'':value).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
-function prettyDate(value){if(!value)return '—';var d=new Date(value);if(isNaN(d.getTime()))return '—';return d.toLocaleString('en-GB',{timeZone:'Africa/Harare',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})}
+function prettyDate(value){if(!value)return '—';var d=new Date(value);if(isNaN(d.getTime()))return '—';return d.toLocaleString('en-GB',{timeZone:(overview&&overview.timezone)||'Africa/Harare',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})}
 function duration(seconds){seconds=Math.max(0,Number(seconds)||0);var d=Math.floor(seconds/86400),h=Math.floor(seconds%86400/3600),m=Math.floor(seconds%3600/60);return (d?d+'d ':'')+h+'h '+m+'m'}
 function toast(message){var node=$('toast');node.textContent=message;node.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(function(){node.classList.remove('show')},3200)}
 async function api(url,options){options=options||{};options.credentials='same-origin';options.headers=Object.assign({'Content-Type':'application/json'},options.headers||{});var response=await fetch(url,options);var data={};try{data=await response.json()}catch(_){}if(response.status===401){showLogin();throw new Error('Dashboard session expired. Sign in again.')}if(!response.ok||data.ok===false)throw new Error(data.error||('Request failed: '+response.status));return data}
-function showLogin(){ $('app').classList.add('hidden');$('login').classList.remove('hidden');if(eventSource){eventSource.close();eventSource=null} }
-async function showApp(){ $('login').classList.add('hidden');$('app').classList.remove('hidden');$('content').innerHTML='<div class="empty">Opening your private control room…</div>';connectEvents();await refreshOverview(true); }
-async function checkAuth(){try{var result=await api('/api/auth/check',{method:'GET',headers:{}});if(result.authenticated)showApp();else showLogin()}catch(_){showLogin()}}
+function showLogin(){if(location.pathname!=='/login'){pendingRoute=location.pathname;history.replaceState({page:'login'},'','/login')} $('app').classList.add('hidden');$('login').classList.remove('hidden');if(eventSource){eventSource.close();eventSource=null}}
+async function showApp(){if(location.pathname==='/login'||location.pathname==='/'){var target=pendingRoute||pathForPage(currentPage);pendingRoute='';history.replaceState({page:pageFromPath(target)},'',target)}currentPage=pageFromPath(location.pathname);$('login').classList.add('hidden');$('app').classList.remove('hidden');$('content').innerHTML='<div class="empty">Opening your private control room…</div>';connectEvents();await refreshOverview(true);renderPage()}
+async function checkAuth(){if(location.pathname!=='/login'&&location.pathname!=='/')currentPage=pageFromPath(location.pathname);try{var result=await api('/api/auth/check',{method:'GET',headers:{}});if(result.authenticated){if(location.pathname==='/login')currentPage='dashboard';showApp()}else showLogin()}catch(_){showLogin()}}
 $('loginButton').addEventListener('click',login);$('loginPassword').addEventListener('keydown',function(e){if(e.key==='Enter')login()});
 async function login(){var password=$('loginPassword').value; $('loginError').textContent='';try{await api('/api/auth/login',{method:'POST',body:JSON.stringify({password:password})});$('loginPassword').value='';showApp()}catch(error){$('loginError').textContent=error.message}}
 $('logoutButton').addEventListener('click',async function(){try{await api('/api/auth/logout',{method:'POST',body:'{}'})}catch(_){}showLogin()});
 $('menuButton').addEventListener('click',function(){$('sidebar').classList.toggle('open')});
-function setPage(page){currentPage=page;$('pageTitle').textContent=pageTitles[page]||'MJK Assistant';document.querySelectorAll('[data-page]').forEach(function(button){button.classList.toggle('active',button.getAttribute('data-page')===page)});$('sidebar').classList.remove('open');renderPage()}
+function setPage(page){currentPage=page;var target=pathForPage(page);if(location.pathname!==target)history.pushState({page:page},'',target);$('pageTitle').textContent=pageTitles[page]||'MJK Assistant';document.querySelectorAll('[data-page]').forEach(function(button){button.classList.toggle('active',button.getAttribute('data-page')===page)});$('sidebar').classList.remove('open');renderPage()}
+window.addEventListener('popstate',function(){if(location.pathname==='/login'){checkAuth();return}currentPage=pageFromPath(location.pathname);if(!$('app').classList.contains('hidden')){$('pageTitle').textContent=pageTitles[currentPage]||'MJK Assistant';renderPage()}else checkAuth()});
 document.addEventListener('click',function(event){var nav=event.target.closest('[data-page]');if(nav){setPage(nav.getAttribute('data-page'))}});
 $('topConnect').addEventListener('click',function(){setPage('dashboard');connectWhatsApp()});
 $('topBotToggle').addEventListener('click',toggleBot);
-function connectEvents(){if(eventSource)return;eventSource=new EventSource('/api/events');eventSource.addEventListener('state',async function(){await refreshOverview(currentPage==='dashboard'||currentPage==='stats')});eventSource.addEventListener('incoming',function(event){var data={};try{data=JSON.parse(event.data||'{}')}catch(_){}toast('New message: '+(data.name||'contact'));notifyNewMessage(data);if(currentPage==='chats')loadChats()});eventSource.addEventListener('reply',function(){if(currentPage==='chats')loadThread(selectedChat)});eventSource.addEventListener('knowledge',function(){if(currentPage==='teach')loadKnowledge()});eventSource.addEventListener('log',function(){if(currentPage==='logs')loadLogs()});eventSource.addEventListener('logs-cleared',function(){logCache=[];if(currentPage==='logs')renderLogs([])});eventSource.onerror=function(){/* EventSource retries automatically. */};}
+function connectEvents(){if(eventSource)return;eventSource=new EventSource('/api/events');eventSource.addEventListener('state',async function(){await refreshOverview(currentPage==='dashboard'||currentPage==='stats')});eventSource.addEventListener('incoming',function(event){var data={};try{data=JSON.parse(event.data||'{}')}catch(_){}toast('New message: '+(data.name||'contact'));notifyNewMessage(data);if(currentPage==='chats')loadChats()});eventSource.addEventListener('reply',function(){if(currentPage==='chats')loadThread(selectedChat)});eventSource.addEventListener('knowledge',function(){if(currentPage==='teach')loadKnowledge()});eventSource.addEventListener('log',function(){if(currentPage==='logs')loadLogs()});eventSource.addEventListener('logs-cleared',function(){logCache=[];if(currentPage==='logs')loadLogs()});eventSource.onerror=function(){/* EventSource retries automatically. */};}
 function notifyNewMessage(data){if(overview&&overview.settings&&overview.settings.notificationsEnabled&&allowSound){try{var AC=window.AudioContext||window.webkitAudioContext;if(AC){var ctx=new AC(),osc=ctx.createOscillator(),gain=ctx.createGain();osc.frequency.value=780;gain.gain.value=.035;osc.connect(gain);gain.connect(ctx.destination);osc.start();osc.stop(ctx.currentTime+.09);osc.onended=function(){ctx.close()}}}catch(_){}}if(overview&&overview.settings&&overview.settings.notificationsEnabled&&'Notification'in window&&Notification.permission==='granted'&&document.hidden){new Notification('MJK Assistant — new message',{body:(data.name||'A contact')+' sent a message.'})}}
 async function refreshOverview(renderVisible){try{overview=await api('/api/overview',{method:'GET'});updateHeader();if(renderVisible&&!$('app').classList.contains('hidden')){if(currentPage==='dashboard')renderDashboard();else if(currentPage==='stats')renderStats()}return overview}catch(error){console.warn(error.message);if(!overview&&renderVisible)$('content').innerHTML='<div class="empty">Unable to load dashboard data. Check the server and tap refresh.</div>';return null}}
-function updateHeader(){if(!overview)return;var wa=overview.whatsapp||{},connected=wa.connected;ambientConnected=Boolean(connected);var status=String(wa.status||'DISCONNECTED').replace(/_/g,' ').toUpperCase();if(status==='AUTHENTICATED')status='FINALISING SYNC';$('topDot').className='status-dot '+(connected?'online':'offline');$('topStatus').textContent=connected?'CONNECTED':status;$('topConnect').textContent=connected?'CONNECTED':'CONNECT';$('topConnect').classList.toggle('green',connected);$('topBotToggle').textContent=overview.settings.botEnabled?'BOT ON':'BOT OFF';$('topBotToggle').classList.toggle('red',overview.settings.botEnabled);$('topBotToggle').classList.toggle('green',!overview.settings.botEnabled)}
+function updateHeader(){if(!overview)return;var wa=overview.whatsapp||{},connected=wa.connected;ambientConnected=Boolean(connected);var status=String(wa.status||'DISCONNECTED').replace(/_/g,' ').toUpperCase();if(status==='AUTHENTICATED')status='FINALISING SYNC';$('topDot').className='status-dot '+(connected?'online':'offline');$('topStatus').textContent=connected?'CONNECTED':status;$('topConnect').textContent=connected?'CONNECTED':'CONNECT';$('topConnect').classList.toggle('green',connected);$('topBotToggle').textContent=botToggleBusy?'SAVING…':(overview.settings.botEnabled?'PAUSE BOT':'RESUME BOT');$('topBotToggle').disabled=botToggleBusy;$('topBotToggle').classList.toggle('red',Boolean(overview.settings.botEnabled));$('topBotToggle').classList.toggle('green',!overview.settings.botEnabled)}
 async function connectWhatsApp(){try{setPage('dashboard');toast('Starting WhatsApp browser…');await api('/api/whatsapp/connect',{method:'POST',body:'{}'});await refreshOverview(true);toast('Connection process started. The QR will appear when WhatsApp Web provides it.')}catch(error){toast(error.message);await refreshOverview(true)}}
 async function connectWhatsAppWithCode(){var field=$('pairPhone');var number=field?field.value.trim():'';if(!number){toast('Enter your WhatsApp number with country code first.');return}var switching=Boolean(overview&&overview.whatsapp&&overview.whatsapp.status==='qr');try{toast(switching?'Closing the QR session safely and switching to phone pairing…':'Requesting WhatsApp pairing code…');await api('/api/whatsapp/pair-code',{method:'POST',body:JSON.stringify({phoneNumber:number})});await refreshOverview(true);toast('Pairing request started. The first code will appear as soon as WhatsApp Web is ready.')}catch(error){toast(error.message);await refreshOverview(true)}}
 var qrCountdownInterval=null;
 function startQrCountdown(expiresAt,hasQr){if(qrCountdownInterval)clearInterval(qrCountdownInterval);var timerNode=$('qrTimer'),expiredNode=$('qrExpiredNotice'),imageNode=$('activeQrImage'),refreshButton=$('qrRefresh');if(!timerNode)return;if(!hasQr||!expiresAt){timerNode.textContent='';return}function tick(){var remaining=Math.max(0,Math.ceil((Number(expiresAt)-Date.now())/1000));if(remaining>0){timerNode.textContent='QR refresh window: '+remaining+'s remaining.'}else{timerNode.textContent='QR refresh requested. Keep this page open.';if(imageNode)imageNode.style.display='none';if(expiredNode)expiredNode.classList.remove('hidden');if(refreshButton){refreshButton.disabled=false;refreshButton.textContent='REQUEST FRESH QR NOW'}}}tick();qrCountdownInterval=setInterval(tick,1000)}
 async function refreshWhatsAppQr(){var button=$('qrRefresh');if(button){button.disabled=true;button.textContent='REQUESTING FRESH QR…'}try{await api('/api/whatsapp/refresh-qr',{method:'POST',body:'{}'});toast('WhatsApp has been asked for a fresh QR.');await refreshOverview(true)}catch(error){toast(error.message);if(button){button.disabled=false;button.textContent='RETRY QR REFRESH'}}}
 async function disconnectWhatsApp(){if(!confirm('Log out this WhatsApp Web session? You will need to scan a new QR code.'))return;try{await api('/api/whatsapp/disconnect',{method:'POST',body:'{}'});await refreshOverview();renderPage();toast('WhatsApp session logged out.')}catch(error){toast(error.message)}}
-async function toggleBot(){if(!overview)await refreshOverview();var next=!(overview&&overview.settings&&overview.settings.botEnabled);try{await api('/api/settings',{method:'PATCH',body:JSON.stringify({botEnabled:next})});await refreshOverview();if(currentPage==='dashboard')renderPage();toast(next?'Bot enabled.':'Bot paused globally.')}catch(error){toast(error.message)}}
+async function toggleBot(){if(botToggleBusy)return;if(!overview)await refreshOverview();var next=!(overview&&overview.settings&&overview.settings.botEnabled);botToggleBusy=true;updateHeader();var hero=$('heroBot');if(hero){hero.disabled=true;hero.textContent='SAVING…'}try{await api('/api/settings',{method:'PATCH',body:JSON.stringify({botEnabled:next})});await refreshOverview();toast(next?'Bot is active.':'Bot is paused globally.')}catch(error){await refreshOverview();toast('Bot setting was not changed: '+error.message)}finally{botToggleBusy=false;updateHeader();if(currentPage==='dashboard')renderDashboard()}}
 function statCard(label,value,foot){return '<div class="panel stat-card"><div class="stat-label">'+esc(label)+'</div><div class="stat-number">'+esc(value)+'</div><div class="stat-foot">'+esc(foot)+'</div></div>'}
 function renderDashboard(){var wa=overview?overview.whatsapp:{};var metrics=overview?overview.metrics:{};var settings=overview?overview.settings:{};var connected=Boolean(wa&&wa.connected);var rawStatus=wa&&wa.status?String(wa.status).replace(/_/g,' ').toUpperCase():'DISCONNECTED';var status=rawStatus==='AUTHENTICATED'?'FINALISING SYNC':rawStatus;var waBusy=connected||['STARTING','RECONNECTING','RECOVERING','QR','PAIRING CODE','FINALISING SYNC'].includes(status);var canSwitchToPairing=!connected&&(status==='QR'||!waBusy);var qrPlaceholder='A genuine QR code will appear here after WhatsApp Web starts.';if(connected)qrPlaceholder='This device is linked and the WhatsApp client is ready.';else if(wa&&wa.sessionSaved&&['STARTING','RECONNECTING','RECOVERING','FINALISING SYNC'].includes(status))qrPlaceholder='Restoring the saved WhatsApp login. A new QR is only needed if WhatsApp rejects that session.';else if(status==='STARTING')qrPlaceholder='Starting secure WhatsApp browser…';else if(status==='RECONNECTING')qrPlaceholder='Restoring the WhatsApp connection…';else if(status==='FINALISING SYNC')qrPlaceholder='WhatsApp has authenticated. Finishing secure chat synchronisation…';else if(status==='RECOVERING')qrPlaceholder='WhatsApp is linked. MJK is safely retrying message-listener initialisation…';else if(wa&&wa.qrExpired)qrPlaceholder='This QR is being refreshed. A new code will appear shortly.';else if(status==='ERROR'||status==='AUTH FAILURE')qrPlaceholder='Connection failed. Use reconnect below or inspect the diagnostic.';var qr=wa&&wa.qr?'<img id="activeQrImage" class="qr-img" alt="WhatsApp Web QR code" src="'+esc(wa.qr)+'">':'<div class="qr-placeholder">'+esc(qrPlaceholder)+'</div>';
 $('content').innerHTML='<div class="grid stats-grid">'+statCard('Total messages',metrics.totalMessages||0,'Inbound messages received')+statCard('Replies sent',metrics.totalReplies||0,'AI and operator replies')+statCard('Active chats',metrics.activeChats||0,'Contacts active in 30 days')+statCard('System uptime',duration(overview?overview.uptimeSeconds:0),'Current server process')+'</div>'+
-'<div class="panel hero '+(connected?'connected-glow':'')+'"><div class="hero-copy"><div class="eyebrow">PERSONAL AI / WHATSAPP BRIDGE</div><h2>Quiet control.<br><span>Sharp intelligence.</span></h2><p>MJK Assistant runs as a private AI sidekick, keeps conversation context, learns facts you teach it, and hands a chat back to you when a human is needed.</p><div class="pill-row"><span class="tag '+(connected?'green':'red')+'">'+esc(status)+'</span><span class="tag '+(settings.botEnabled?'blue':'red')+'">BOT '+(settings.botEnabled?'ENABLED':'PAUSED')+'</span><span class="tag">GEMINI '+(settings.geminiConfigured?'READY':'NOT SET')+'</span></div><div class="hero-actions"><button class="btn '+(connected?'green':'')+'" id="heroConnect" '+(waBusy?'disabled':'')+'> '+(connected?'WHATSAPP CONNECTED':'CONNECT NUMBER')+'</button><button class="btn red" id="heroDisconnect" '+(connected?'':'disabled')+'>DISCONNECT</button><button class="btn ghost" id="heroBot">'+(settings.botEnabled?'BOT OFF':'BOT ON')+'</button></div></div><div class="hero-orbit"><div class="orbit-aura"></div><div class="orbit-track orbit-track-one"><span class="orbit-label">MEMORY CORE</span></div><div class="orbit-track orbit-track-two"><span class="orbit-label">'+(connected?'LIVE WHATSAPP LINK':'SECURE LINK READY')+'</span></div><div class="orbit-track orbit-track-three"><span class="orbit-label">KNOWLEDGE SYNC</span></div><div class="globe"><canvas id="globeCanvas"></canvas></div></div></div>'+
+'<div class="panel hero '+(connected?'connected-glow':'')+'"><div class="hero-copy"><div class="eyebrow">PERSONAL AI / WHATSAPP BRIDGE</div><h2>Quiet control.<br><span>Sharp intelligence.</span></h2><p>MJK Assistant runs as a private AI sidekick, keeps conversation context, learns facts you teach it, and hands a chat back to you when a human is needed.</p><div class="pill-row"><span class="tag '+(connected?'green':'red')+'">'+esc(status)+'</span><span class="tag '+(settings.botEnabled?'green':'red')+'">'+(settings.botEnabled?'BOT ACTIVE':'BOT PAUSED')+'</span><span class="tag">GEMINI '+(settings.geminiConfigured?'READY':'NOT SET')+'</span></div><div class="hero-actions"><button class="btn '+(connected?'green':'')+'" id="heroConnect" '+(waBusy?'disabled':'')+'> '+(connected?'WHATSAPP CONNECTED':'CONNECT NUMBER')+'</button><button class="btn red" id="heroDisconnect" '+(connected?'':'disabled')+'>DISCONNECT</button><button class="btn ghost" id="heroBot" '+(botToggleBusy?'disabled':'')+'>'+(botToggleBusy?'SAVING…':(settings.botEnabled?'PAUSE BOT':'RESUME BOT'))+'</button></div></div><div class="hero-orbit"><div class="orbit-aura"></div><div class="orbit-track orbit-track-one"><span class="orbit-label">MEMORY CORE</span></div><div class="orbit-track orbit-track-two"><span class="orbit-label">'+(connected?'LIVE WHATSAPP LINK':'SECURE LINK READY')+'</span></div><div class="orbit-track orbit-track-three"><span class="orbit-label">KNOWLEDGE SYNC</span></div><div class="globe"><canvas id="globeCanvas"></canvas></div></div></div>'+
 '<div class="section-head"><div class="section-title">Connection status</div><div class="section-note">Messaging runs independently while the hosting instance is awake.</div></div>'+
-'<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">WhatsApp bridge</div><span class="tag '+(connected?'green':(status==='STARTING'||status==='RECONNECTING'||status==='PAIRING CODE'||status==='FINALISING SYNC'||status==='RECOVERING'||status==='QR'?'blue':'red'))+'">'+esc(status)+'</span></div><div class="connection-body"><div class="connection-emblem '+(connected?'online':'')+'">◉</div><div style="flex:1;min-width:170px"><div style="font-size:15px;font-weight:850">'+(connected?'Account linked':(status==='STARTING'?'Starting browser…':(status==='RECONNECTING'?'Restoring connection…':(status==='FINALISING SYNC'?'Authentication complete · finishing setup…':(status==='RECOVERING'?'Repairing WhatsApp message listeners…':(status==='ERROR'||status==='AUTH FAILURE'?'Connection needs attention':'Waiting for connection'))))))+'</div><div class="small muted" style="margin-top:5px">'+(connected?'Account ending in '+esc(wa.account||'linked'):(wa.pairingCode?'Enter the displayed code in WhatsApp → Linked devices → Link with phone number instead.':'Use the QR method or enter your phone number below for a pairing code.'))+'</div><div class="small muted" style="margin-top:8px">Session profile: '+(wa.sessionSaved?'saved login found — restoring/available':'no saved login found')+'</div></div></div>'+(wa.lastError?'<div class="connection-error"><b>Last connection error</b><br>'+esc(wa.lastError)+'</div>':'')+'<div class="divider"></div><div class="connection-note">Your WhatsApp session is stored in the server data directory. A free Render instance can lose local files when it restarts or spins down.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Device linking</div><span class="tag">WHATSAPP WEB</span></div><div class="qr-wrap">'+(wa.pairingCode?'<div style="padding:14px 10px;border:1px solid rgba(40,167,255,.32);border-radius:14px;background:rgba(16,58,91,.24);text-align:center;margin-bottom:12px"><div class="small muted">YOUR WHATSAPP LINKING CODE</div><div style="font-size:28px;font-weight:950;letter-spacing:.16em;margin:8px 0;color:#70caff">'+esc(wa.pairingCode)+'</div><div class="small muted">Enter this code in WhatsApp → Linked devices → Link with phone number instead.</div></div>':qr)+'<div id="qrTimer" class="small muted">QR is refreshed within 60 seconds if WhatsApp has not already rotated it.</div><div id="qrExpiredNotice" class="small muted hidden">This QR refresh window has ended. A fresh code is being requested.</div><div class="small muted">QR method: WhatsApp → Linked devices → Link a device. Scan the latest code. WhatsApp controls its token expiry; MJK requests a fresh code after 60 seconds without restarting Chrome.</div><button class="btn full" id="qrConnect" '+(waBusy?'disabled':'')+'>'+(connected?'CONNECTED':(status==='QR'?'SCAN CURRENT QR CODE':(status==='PAIRING CODE'?'PAIRING CODE ACTIVE':(status==='FINALISING SYNC'?'FINISHING SETUP…':(status==='RECOVERING'?'RECOVERING…':(status==='STARTING'?'STARTING…':(status==='RECONNECTING'?'RECONNECTING…':(status==='ERROR'||status==='AUTH FAILURE'||status==='DISCONNECTED'?'RECONNECT WHATSAPP':'GENERATE QR CODE'))))))))+'</button><button class="btn full ghost '+(status==='QR'?'':'hidden')+'" id="qrRefresh" type="button" '+(wa.qrRefreshPending?'disabled':'')+'>'+(wa.qrRefreshPending?'REQUESTING FRESH QR…':'REFRESH QR CODE')+'</button><div class="divider"></div><div class="field"><label for="pairPhone">Pair using your phone number</label><input id="pairPhone" type="tel" inputmode="numeric" autocomplete="tel" '+(canSwitchToPairing?'':'disabled')+' placeholder="26377XXXXXXX" value="'+esc(wa.pairingPhone||'')+'"><div class="small muted">Use the full international number, including country code. No plus sign is needed. The first code is requested as soon as the WhatsApp page is ready.</div></div><button class="btn full ghost" id="pairConnect" '+(canSwitchToPairing?'':'disabled')+'>'+(status==='QR'?'SWITCH TO PHONE PAIRING':'GET PHONE PAIRING CODE')+'</button></div></div></div>'+
+'<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">WhatsApp bridge</div><span class="tag '+(connected?'green':(status==='STARTING'||status==='RECONNECTING'||status==='PAIRING CODE'||status==='FINALISING SYNC'||status==='RECOVERING'||status==='QR'?'blue':'red'))+'">'+esc(status)+'</span></div><div class="connection-body"><div class="connection-emblem '+(connected?'online':'')+'">◉</div><div style="flex:1;min-width:170px"><div style="font-size:15px;font-weight:850">'+(connected?'Account linked':(status==='STARTING'?'Starting browser…':(status==='RECONNECTING'?'Restoring connection…':(status==='FINALISING SYNC'?'Authentication complete · finishing setup…':(status==='RECOVERING'?'Repairing WhatsApp message listeners…':(status==='ERROR'||status==='AUTH FAILURE'?'Connection needs attention':'Waiting for connection'))))))+'</div><div class="small muted" style="margin-top:5px">'+(connected?'Account ending in '+esc(wa.account||'linked'):(wa.pairingCode?'Enter the displayed code in WhatsApp → Linked devices → Link with phone number instead.':'Use the QR method or enter your phone number below for a pairing code.'))+'</div><div class="small muted" style="margin-top:8px">Session profile: '+(wa.sessionSaved?'saved login found — restoring/available':'no saved login found')+'</div></div></div>'+(wa.lastError?'<div class="connection-error"><b>Last connection error</b><br>'+esc(wa.lastError)+'</div>':'')+'<div class="divider"></div><div class="connection-note">Your WhatsApp session is stored in the server data directory. A free Render instance can lose local files when it restarts or spins down.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Device linking</div><span class="tag">WHATSAPP WEB</span></div><div class="qr-wrap">'+(wa.pairingCode?'<div style="padding:14px 10px;border:1px solid rgba(40,167,255,.32);border-radius:14px;background:rgba(16,58,91,.24);text-align:center;margin-bottom:12px"><div class="small muted">YOUR WHATSAPP LINKING CODE</div><div style="font-size:28px;font-weight:950;letter-spacing:.16em;margin:8px 0;color:#70caff">'+esc(wa.pairingCode)+'</div><div class="small muted">Enter this code in WhatsApp → Linked devices → Link with phone number instead.</div></div>':qr)+'<div id="qrTimer" class="small muted">QR is refreshed within 60 seconds if WhatsApp has not already rotated it.</div><div id="qrExpiredNotice" class="small muted hidden">This QR refresh window has ended. A fresh code is being requested.</div><div class="small muted">QR method: WhatsApp → Linked devices → Link a device. Scan the latest code. WhatsApp controls its token expiry; MJK requests a fresh code after 60 seconds without restarting Chrome.</div><button class="btn full" id="qrConnect" '+(waBusy?'disabled':'')+'>'+(connected?'CONNECTED':(status==='QR'?'SCAN CURRENT QR CODE':(status==='PAIRING CODE'?'PAIRING CODE ACTIVE':(status==='FINALISING SYNC'?'FINISHING SETUP…':(status==='RECOVERING'?'RECOVERING…':(status==='STARTING'?'STARTING…':(status==='RECONNECTING'?'RECONNECTING…':(status==='ERROR'||status==='AUTH FAILURE'||status==='DISCONNECTED'?'RECONNECT WHATSAPP':'GENERATE QR CODE'))))))))+'</button><button class="btn full ghost '+(status==='QR'?'':'hidden')+'" id="qrRefresh" type="button" '+(wa.qrRefreshPending?'disabled':'')+'>'+(wa.qrRefreshPending?'REQUESTING FRESH QR…':'REFRESH QR CODE')+'</button><div class="divider"></div><div class="field"><label for="pairPhone">Pair using your phone number</label><input id="pairPhone" type="tel" inputmode="numeric" autocomplete="tel" '+(canSwitchToPairing?'':'disabled')+' placeholder="'+esc(DEFAULT_COUNTRY_CODE)+'7XXXXXXXX" value="'+esc(wa.pairingPhone||'')+'"><div class="small muted">Use the full international number, including country code. No plus sign is needed. The first code is requested as soon as the WhatsApp page is ready.</div></div><button class="btn full ghost" id="pairConnect" '+(canSwitchToPairing?'':'disabled')+'>'+(status==='QR'?'SWITCH TO PHONE PAIRING':'GET PHONE PAIRING CODE')+'</button></div></div></div>'+
 '<div class="section-head"><div class="section-title">Recent contacts</div><button class="btn ghost" id="goChats">OPEN LIVE CHATS</button></div><div class="panel panel-pad"><div id="recentChats" class="chat-list">'+recentChatsHtml()+'</div></div>';
 $('heroConnect').addEventListener('click',connectWhatsApp);$('qrConnect').addEventListener('click',connectWhatsApp);$('pairConnect').addEventListener('click',connectWhatsAppWithCode);if($('qrRefresh'))$('qrRefresh').addEventListener('click',refreshWhatsAppQr);$('heroDisconnect').addEventListener('click',disconnectWhatsApp);$('heroBot').addEventListener('click',toggleBot);$('goChats').addEventListener('click',function(){setPage('chats')});startQrCountdown(wa&&wa.qrExpiresAt,Boolean(wa&&wa.qr));drawGlobe(connected);}
 function initAmbient(){var canvas=$('ambient');if(!canvas||canvas.getAttribute('data-ready')==='1')return;canvas.setAttribute('data-ready','1');var ctx=canvas.getContext('2d'),w=0,h=0,dpr=1,particles=[];function resize(){w=window.innerWidth;h=window.innerHeight;dpr=Math.min(window.devicePixelRatio||1,1.35);canvas.width=Math.floor(w*dpr);canvas.height=Math.floor(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);var count=w<700?28:55;particles=[];for(var i=0;i<count;i++)particles.push({x:Math.random()*w,y:Math.random()*h,vx:(Math.random()-.5)*.22,vy:(Math.random()-.5)*.22,r:.5+Math.random()*1.2})}function frame(){ctx.clearRect(0,0,w,h);var speed=ambientConnected?1.8:0.75;for(var i=0;i<particles.length;i++){var p=particles[i];p.x+=p.vx*speed;p.y+=p.vy*speed;if(p.x<0)p.x=w;if(p.x>w)p.x=0;if(p.y<0)p.y=h;if(p.y>h)p.y=0;ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,Math.PI*2);ctx.fillStyle=ambientConnected?'rgba(66,220,155,.56)':'rgba(68,149,205,.42)';ctx.fill();for(var j=i+1;j<particles.length;j++){var q=particles[j],dx=p.x-q.x,dy=p.y-q.y,dist=dx*dx+dy*dy;if(dist<10500){ctx.beginPath();ctx.moveTo(p.x,p.y);ctx.lineTo(q.x,q.y);ctx.strokeStyle=ambientConnected?'rgba(66,220,155,'+(0.11*(1-dist/10500))+')':'rgba(40,167,255,'+(0.085*(1-dist/10500))+')';ctx.lineWidth=.6;ctx.stroke()}}}ambientFrame=requestAnimationFrame(frame)}resize();window.addEventListener('resize',resize,{passive:true});frame()}
@@ -2183,10 +2224,11 @@ async function saveLesson(){var q=$('teachQuestion').value.trim(),a=$('teachAnsw
 async function renderControls(){await loadChats();var allow=overview&&overview.settings?overview.settings.allowChats:[];var exclude=overview&&overview.settings?overview.settings.excludeChats:[];$('content').innerHTML='<div class="panel panel-pad"><div class="panel-head"><div><div class="panel-title">Choose where the assistant can reply</div><div class="small muted" style="margin-top:4px">Excluded chats always override the allow-list. Groups remain disabled unless you switch them on in Settings.</div></div><button class="btn ghost" id="clearAllow">CLEAR ALLOW-LIST</button></div><div class="notice">When the allow-list is empty, the assistant can reply to eligible direct chats that message first, except excluded or paused chats. Once you select one or more allowed chats, only those selected chats are eligible.</div><div class="field"><input id="controlSearch" placeholder="Filter contacts by name or number"></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Contact</th><th>Type</th><th>Allow</th><th>Exclude</th><th>Pause</th></tr></thead><tbody id="controlRows"></tbody></table></div><div class="small muted" style="margin-top:12px">Contacts appear after the WhatsApp account has a chat with them. This dashboard does not scrape phone contacts.</div></div>';
 function buildRows(){var query=($('controlSearch').value||'').toLowerCase();var list=chatList.filter(function(c){return (c.name+' '+c.phone+' '+c.id).toLowerCase().includes(query)});$('controlRows').innerHTML=list.map(function(c){return '<tr><td><b>'+esc(c.name)+'</b><div class="small muted mono">'+esc(c.phone||c.id)+'</div></td><td>'+ (c.isGroup?'GROUP':'DIRECT')+'</td><td><input type="checkbox" data-access="allow" data-id="'+esc(c.id)+'" '+(allow.indexOf(c.id)>=0?'checked':'')+'></td><td><input type="checkbox" data-access="exclude" data-id="'+esc(c.id)+'" '+(exclude.indexOf(c.id)>=0?'checked':'')+'></td><td><input type="checkbox" data-access="pause" data-id="'+esc(c.id)+'" '+(c.paused?'checked':'')+'></td></tr>'}).join('')||'<tr><td colspan="5">No chats available.</td></tr>';$('controlRows').querySelectorAll('input').forEach(function(input){input.addEventListener('change',async function(){var id=input.getAttribute('data-id'),type=input.getAttribute('data-access'),action;if(type==='allow')action=input.checked?'allow':'disallow';if(type==='exclude')action=input.checked?'exclude':'unexclude';if(type==='pause')action=input.checked?'pause':'resume';try{await api('/api/chats/control',{method:'POST',body:JSON.stringify({id:id,action:action})});await refreshOverview();await renderControls();toast('Chat controls updated.')}catch(error){toast(error.message)}})})}
 buildRows();$('controlSearch').addEventListener('input',buildRows);$('clearAllow').addEventListener('click',async function(){try{await api('/api/chats/clear-allowlist',{method:'POST',body:'{}'});await refreshOverview();renderControls();toast('Allow-list cleared.')}catch(error){toast(error.message)}})}
-function renderSettings(){var s=overview&&overview.settings||{};$('content').innerHTML='<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Bot behaviour</div><span class="tag blue">LIVE CONFIGURATION</span></div><div class="toggle-row"><div><div class="toggle-label">Global bot switch</div><div class="toggle-help">Pause or resume automated replies without logging out.</div></div><label class="switch"><input type="checkbox" id="settingBot" '+(s.botEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Reply in groups</div><div class="toggle-help">Off by default. Enable only in groups where members expect an automated assistant.</div></div><label class="switch"><input type="checkbox" id="settingGroups" '+(s.replyInGroups?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Daily owner report</div><div class="toggle-help">Send a daily summary to the configured owner number.</div></div><label class="switch"><input type="checkbox" id="settingDigest" '+(s.dailyDigestEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Browser notifications</div><div class="toggle-help">New-message notification and optional sound while dashboard is open.</div></div><label class="switch"><input type="checkbox" id="settingNotifications" '+(s.notificationsEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="field"><label>Owner WhatsApp number (international format)</label><input id="ownerNumber" value="'+esc(s.ownerNumber||'')+'" placeholder="2637XXXXXXXX" inputmode="numeric"><div class="small muted">Only this number can use BOT ON/OFF and WhatsApp TEACH commands. Include country code, without a plus sign if possible.</div></div><div class="form-grid"><div class="field"><label>Reply speed</label><select id="replySpeed"><option value="standard" '+(s.replySpeed==='standard'?'selected':'')+'>Standard · steady</option><option value="fast" '+(s.replySpeed==='fast'?'selected':'')+'>Fast · reduced delay</option><option value="ultra" '+(s.replySpeed==='ultra'?'selected':'')+'>Ultra · shortest delay</option></select></div><div class="field"><label>Daily report hour (Harare)</label><select id="digestHour">'+Array.from({length:24},function(_,i){return '<option value="'+i+'" '+(Number(s.dailyDigestHour)===i?'selected':'')+'>'+String(i).padStart(2,'0')+':00</option>'}).join('')+'</select></div></div><button class="btn full" id="saveSettings">SAVE SETTINGS</button><div class="divider"></div><div class="notice warn">Speed controls only set a small operational response delay. They are not anti-ban protection and do not authorize mass or unsolicited messaging.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Gemini AI connection</div><span class="tag '+(s.geminiConfigured?'green':'red')+'">'+(s.geminiConfigured?'CONFIGURED':'MISSING KEY')+'</span></div><div class="small muted" style="line-height:1.6">Current model: <b class="mono">'+esc('gemini-3.8-flash')+'</b>. The API key is used only on the server and is never returned to the browser.</div><div class="field"><label>Paste Gemini API key</label><input id="geminiKey" type="password" autocomplete="new-password" placeholder="Paste key here — never share it with anyone"></div><button class="btn full" id="saveGemini">SAVE GEMINI KEY</button><div class="notice" style="margin-top:13px">Local mode: saves to the project .env file. Hosted mode: add GEMINI_API_KEY in the deployment Secrets/Environment panel as well so redeploys do not lose it.</div><div class="divider"></div><div class="panel-head"><div class="panel-title">Notifications</div></div><button class="btn ghost full" id="enableAlerts">ENABLE SOUND + BROWSER ALERTS</button><div class="small muted" style="margin-top:8px">Browser sound needs a user gesture. The server-side WhatsApp bot keeps operating even when the dashboard is closed.</div><div class="divider"></div><div class="metric-line"><span>Memory window</span><strong>Last 20 messages / chat</strong></div><div class="metric-line"><span>Reply variation memory</span><strong>Last 10 replies / chat</strong></div><div class="metric-line"><span>Model</span><strong>Gemini 3.8 Flash</strong></div></div></div>';
-$('saveSettings').addEventListener('click',saveSettings);$('saveGemini').addEventListener('click',saveGemini);$('enableAlerts').addEventListener('click',async function(){allowSound=true;if('Notification'in window){try{var permission=await Notification.requestPermission();toast('Browser notifications: '+permission)}catch(_){toast('Sound enabled for this dashboard session.')}}else toast('Sound enabled for this dashboard session.')});}
+function renderSettings(){var s=overview&&overview.settings||{};$('content').innerHTML='<div class="grid two-col"><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Bot behaviour</div><span class="tag blue">LIVE CONFIGURATION</span></div><div class="toggle-row"><div><div class="toggle-label">Global bot switch</div><div class="toggle-help">Pause or resume automated replies without logging out.</div></div><label class="switch"><input type="checkbox" id="settingBot" '+(s.botEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Reply in groups</div><div class="toggle-help">Off by default. Enable only in groups where members expect an automated assistant.</div></div><label class="switch"><input type="checkbox" id="settingGroups" '+(s.replyInGroups?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Daily owner report</div><div class="toggle-help">Send a daily summary to the configured owner number.</div></div><label class="switch"><input type="checkbox" id="settingDigest" '+(s.dailyDigestEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="toggle-row"><div><div class="toggle-label">Browser notifications</div><div class="toggle-help">New-message notification and optional sound while dashboard is open.</div></div><label class="switch"><input type="checkbox" id="settingNotifications" '+(s.notificationsEnabled?'checked':'')+'><span class="slider"></span></label></div><div class="field"><label>Owner WhatsApp number (international format)</label><input id="ownerNumber" value="'+esc(s.ownerNumber||'')+'" placeholder="2637XXXXXXXX" inputmode="numeric"><div class="small muted">Only this number can use BOT ON/OFF and WhatsApp TEACH commands. Include country code, without a plus sign if possible.</div></div><div class="form-grid"><div class="field"><label>Reply speed</label><select id="replySpeed"><option value="standard" '+(s.replySpeed==='standard'?'selected':'')+'>Standard · steady</option><option value="fast" '+(s.replySpeed==='fast'?'selected':'')+'>Fast · reduced delay</option><option value="ultra" '+(s.replySpeed==='ultra'?'selected':'')+'>Ultra · shortest delay</option></select></div><div class="field"><label>Daily report hour (Harare)</label><select id="digestHour">'+Array.from({length:24},function(_,i){return '<option value="'+i+'" '+(Number(s.dailyDigestHour)===i?'selected':'')+'>'+String(i).padStart(2,'0')+':00</option>'}).join('')+'</select></div></div><button class="btn full" id="saveSettings">SAVE SETTINGS</button><div class="divider"></div><div class="notice warn">Speed controls only set a small operational response delay. They are not anti-ban protection and do not authorize mass or unsolicited messaging.</div></div><div class="panel panel-pad"><div class="panel-head"><div class="panel-title">Gemini AI connection</div><span class="tag '+(s.geminiConfigured?'green':'red')+'">'+(s.geminiConfigured?'CONFIGURED':'MISSING KEY')+'</span></div><div class="small muted" style="line-height:1.6">Primary model: <b class="mono">'+esc(GEMINI_MODEL)+'</b><br>Fallback model: <b class="mono">'+esc(GEMINI_FALLBACK_MODEL)+'</b>. The API key is never returned to the browser.</div><div class="field"><label>Paste Gemini API key</label><input id="geminiKey" type="password" autocomplete="new-password" placeholder="Paste key here — never share it with anyone"></div><button class="btn full" id="saveGemini">SAVE GEMINI KEY</button><button class="btn ghost full" id="testGemini" style="margin-top:9px">TEST GEMINI CONNECTION</button><div class="small muted" id="geminiTestResult" role="status" aria-live="polite" style="margin-top:9px">Connection test has not been run.</div><div class="notice" style="margin-top:13px">Local mode: saves to the project .env file. Hosted mode: add GEMINI_API_KEY in the deployment Secrets/Environment panel as well so redeploys do not lose it.</div><div class="divider"></div><div class="panel-head"><div class="panel-title">Notifications</div></div><button class="btn ghost full" id="enableAlerts">ENABLE SOUND + BROWSER ALERTS</button><div class="small muted" style="margin-top:8px">Browser sound needs a user gesture. The server-side WhatsApp bot keeps operating even when the dashboard is closed.</div><div class="divider"></div><div class="metric-line"><span>Memory window</span><strong>Last 20 messages / chat</strong></div><div class="metric-line"><span>Reply variation memory</span><strong>Last 10 replies / chat</strong></div><div class="metric-line"><span>Model</span><strong>Gemini 3.8 Flash</strong></div></div></div>';
+$('saveSettings').addEventListener('click',saveSettings);$('saveGemini').addEventListener('click',saveGemini);$('testGemini').addEventListener('click',testGeminiConnection);$('enableAlerts').addEventListener('click',async function(){allowSound=true;if('Notification'in window){try{var permission=await Notification.requestPermission();toast('Browser notifications: '+permission)}catch(_){toast('Sound enabled for this dashboard session.')}}else toast('Sound enabled for this dashboard session.')});}
 async function saveSettings(){var payload={botEnabled:$('settingBot').checked,replyInGroups:$('settingGroups').checked,dailyDigestEnabled:$('settingDigest').checked,notificationsEnabled:$('settingNotifications').checked,ownerNumber:$('ownerNumber').value,replySpeed:$('replySpeed').value,dailyDigestHour:Number($('digestHour').value)};try{await api('/api/settings',{method:'PATCH',body:JSON.stringify(payload)});await refreshOverview();toast('Settings saved.')}catch(error){toast(error.message)}}
 async function saveGemini(){var key=$('geminiKey').value.trim();if(!key){toast('Paste a Gemini API key first.');return}try{var result=await api('/api/settings/gemini-key',{method:'POST',body:JSON.stringify({apiKey:key})});$('geminiKey').value='';await refreshOverview();toast(result.note||'Gemini key saved.')}catch(error){toast(error.message)}}
+async function testGeminiConnection(){var button=$('testGemini'),node=$('geminiTestResult');if(!button||!node)return;button.disabled=true;button.textContent='TESTING GEMINI…';node.textContent='Sending a minimal live Gemini request…';try{var result=await api('/api/gemini/test',{method:'POST',body:'{}'});node.textContent='SUCCESS · HTTP '+result.httpStatus+' · '+result.modelUsed+' · '+result.latencyMs+' ms';toast('Gemini connection verified.')}catch(error){node.textContent='FAILED · '+error.message;toast('Gemini test failed: '+error.message)}finally{button.disabled=false;button.textContent='TEST GEMINI CONNECTION'}}
 async function loadLogs(){try{var data=await api('/api/logs',{method:'GET'});renderLogs(data.logs||[])}catch(error){toast(error.message)}}
 function renderLogs(list){logCache=Array.isArray(list)?list:[];var node=$('logRows');if(!node)return;var query=(($('logSearch')&&$('logSearch').value)||'').toLowerCase();var level=($('logLevel')&&$('logLevel').value)||'all';var visible=logCache.filter(function(log){var hay=(String(log.level||'')+' '+String(log.message||'')+' '+String(log.details||'')).toLowerCase();return (level==='all'||String(log.level)===level)&&(!query||hay.indexOf(query)>=0)});node.innerHTML=visible.length?visible.map(function(log){var detail=log.details?'<span class="log-details">'+esc(log.details)+'</span>':'';return '<tr><td class="mono">'+esc(prettyDate(log.time))+'</td><td><span class="log-level '+esc(log.level)+'">'+esc(log.level)+'</span></td><td>'+esc(log.message)+detail+'</td></tr>'}).join(''):'<tr><td colspan="3">No matching events.</td></tr>'}
 function renderLogsPage(){$('content').innerHTML='<div class="panel panel-pad"><div class="panel-head"><div><div class="panel-title">System event stream</div><div class="small muted" style="margin-top:4px">Live connection, browser, AI, safety, admin, delivery and failure events.</div></div><span class="log-live">● LIVE EVENTS</span></div><div class="log-tools"><input id="logSearch" placeholder="Search events, errors or contacts"><select id="logLevel"><option value="all">All levels</option><option>success</option><option>info</option><option>settings</option><option>security</option><option>message</option><option>operator</option><option>handover</option><option>warning</option><option>error</option><option>safety</option></select><button class="btn ghost" id="refreshLogs">REFRESH</button><button class="btn ghost" id="copyLogs">COPY LOGS</button><button class="btn ghost" id="downloadLogs">DOWNLOAD LOGS</button><button class="btn red" id="clearLogs">CLEAR LOGS</button></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Time · Harare</th><th>Level</th><th>Event / details</th></tr></thead><tbody id="logRows"></tbody></table></div></div>';$('refreshLogs').addEventListener('click',loadLogs);$('copyLogs').addEventListener('click',copySystemLogs);$('downloadLogs').addEventListener('click',downloadSystemLogs);$('clearLogs').addEventListener('click',clearSystemLogs);$('logSearch').addEventListener('input',function(){renderLogs(logCache)});$('logLevel').addEventListener('change',function(){renderLogs(logCache)});loadLogs()}

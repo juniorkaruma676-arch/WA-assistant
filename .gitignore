@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.mjk-data/
+.wwebjs_auth/
+.wwebjs_cache/
+whatsapp-auth/
+logs/
+*.log
+*.tmp
+coverage/
+.DS_Store

@@ -1,0 +1,4 @@
+'use strict';
+function isEligibleInboundMessage(message,normalizedBody){if(!message||message.fromMe||message.isStatus)return false;const body=normalizedBody===undefined?String(message.body||'').trim():String(normalizedBody||'').trim();if(!body)return false;const from=String(message.from||'').toLowerCase();if(!from||from==='status@broadcast'||/@(?:broadcast|newsletter|channel)$/.test(from))return false;if(message.isStatusBroadcast||message.isNewsletter||message.isChannel)return false;return true}
+function rememberMessageId(messageId,seen,maxEntries=2500){const id=String(messageId||'').trim();if(!id)return false;if(seen.has(id))return true;seen.add(id);while(seen.size>maxEntries)seen.delete(seen.values().next().value);return false}
+module.exports={isEligibleInboundMessage,rememberMessageId};
