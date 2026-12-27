@@ -202,6 +202,8 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('Pairing request started.'));
 
     // Exercise the actual local pause/resume endpoint through the visible control.
+    const persistedStateFile = path.join(dataDir, 'state.json');
+    const beforeBotToggle = JSON.parse(fs.readFileSync(persistedStateFile, 'utf8')).settings.botEnabled;
     const toggle = await page.$('#topBotToggle');
     const initialToggle = await page.evaluate(node => node.textContent.trim(), toggle);
     await page.click('#topBotToggle');
@@ -209,9 +211,12 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
       const node = document.querySelector('#topBotToggle');
       return node && node.textContent.trim() !== previous && !node.textContent.includes('SAVING');
     }, { timeout: 10000 }, initialToggle);
-    const persistedStateFile = path.join(dataDir, 'state.json');
-    const beforeBotToggle = JSON.parse(fs.readFileSync(persistedStateFile, 'utf8')).settings.botEnabled;
     const pausedToggle = await page.$eval('#topBotToggle', node => node.textContent.trim());
+    assert.equal(
+      JSON.parse(fs.readFileSync(persistedStateFile, 'utf8')).settings.botEnabled,
+      !beforeBotToggle,
+      'The paused/resumed bot setting must be durably written before the UI reports success.'
+    );
     await page.click('#topBotToggle');
     await page.waitForFunction(previous => {
       const node = document.querySelector('#topBotToggle');
@@ -219,19 +224,8 @@ test('headless dashboard boot, all seven routes, actions and logout', { timeout:
     }, { timeout: 10000 }, pausedToggle);
     assert.equal(
       JSON.parse(fs.readFileSync(persistedStateFile, 'utf8')).settings.botEnabled,
-      !beforeBotToggle,
-      'Bot setting response must not succeed before the new value is durably written.'
-    );
-    const pausedValue = JSON.parse(fs.readFileSync(persistedStateFile, 'utf8')).settings.botEnabled;
-    await page.click('#topBotToggle');
-    await page.waitForFunction(previous => {
-      const node = document.querySelector('#topBotToggle');
-      return node && node.textContent.trim() !== previous && !node.textContent.includes('SAVING');
-    }, { timeout: 10000 }, pausedToggle === 'PAUSE BOT' ? 'RESUME BOT' : 'PAUSE BOT');
-    assert.equal(
-      JSON.parse(fs.readFileSync(persistedStateFile, 'utf8')).settings.botEnabled,
-      !pausedValue,
-      'Resumed bot setting must also be durably saved.'
+      beforeBotToggle,
+      'Reversing the bot setting must also be durably saved.'
     );
 
     // Clear Logs must ask for confirmation and leave the server-side audit record.
