@@ -81,7 +81,7 @@ test('incoming event metadata uses event fields and never calls Puppeteer-backed
   assert.equal(lookupCalls, 0);
 });
 
-test('group event metadata uses author identity and preserves group name if present', () => {
+test('group event metadata uses sender identity without confusing it for the group name', () => {
   const result = extractInboundMetadata({
     from: '120363000000@g.us',
     author: '447700900321@c.us',
@@ -90,7 +90,17 @@ test('group event metadata uses author identity and preserves group name if pres
   assert.equal(result.chatId, '120363000000@g.us');
   assert.equal(result.isGroup, true);
   assert.equal(result.senderNumber, '447700900321');
-  assert.equal(result.name, 'Group Sender');
+  assert.equal(result.name, 'WhatsApp group');
+});
+
+test('group event metadata preserves a supplied group label', () => {
+  const result = extractInboundMetadata({
+    from: '120363000000@g.us',
+    author: '447700900321@c.us',
+    _data: { notifyName: 'Group Sender', chatName: 'MJK Test Group' }
+  });
+  assert.equal(result.name, 'MJK Test Group');
+  assert.equal(result.senderNumber, '447700900321');
 });
 
 test('dashboard chat listing never calls WhatsApp Web getChats', () => {
