@@ -130,3 +130,15 @@ test('all app WhatsApp sends route through the single outbound queue', () => {
   assert.doesNotMatch(server, /waClient\.sendMessage\s*\(/);
   assert.match(server, /whatsappOutboundQueue\.run\(async \(\) =>/);
 });
+
+test('Gemini request timeout is always finite and bounded', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.match(server, /Number\.isFinite\(parsedGeminiTimeoutMs\)/);
+  assert.match(server, /Math\.max\(10000, Math\.min\(60000, parsedGeminiTimeoutMs\)\)/);
+  assert.match(server, /httpOptions: \{ timeout: GEMINI_REQUEST_TIMEOUT_MS, retryOptions: \{ attempts: 1 \} \}/);
+});
+
+test('server declares one Gemini response text extractor', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.equal((server.match(/function extractGeminiText\(/g) || []).length, 1);
+});
