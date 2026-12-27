@@ -7,7 +7,7 @@ function digits(value) {
 function phoneFromJid(value) {
   if (typeof value !== 'string') return '';
   const input = value.trim();
-  if (/^\\+?\\d{7,15}$/.test(input)) return digits(input);
+  if (/^\+?\d{7,15}$/.test(input)) return digits(input);
   const match = input.match(/^(\\d{7,15})@c\\.us$/i);
   return match ? match[1] : '';
 }
@@ -55,7 +55,7 @@ function extractInboundMetadata(message, knownProfile = {}) {
   ].find(value => typeof value === 'string' && value.trim());
 
   const name = String(isGroup ? groupName : (contactName || 'Unknown contact'))
-    .replace(/[\\r\\n<>]/g, '')
+    .replace(/[\r\n<>]/g, '')
     .slice(0, 80);
 
   return { chatId, isGroup, senderId, senderNumber, name };
