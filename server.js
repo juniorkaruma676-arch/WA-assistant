@@ -1563,6 +1563,14 @@ function extractGeminiText(response){
  }
  return String(output||'').trim();
 }
+function extractGeminiText(response){
+ let output=response&&response.text;
+ if(typeof output==='function')output=output.call(response);
+ if(!output&&response&&Array.isArray(response.candidates)){
+  output=response.candidates.flatMap(candidate=>candidate&&candidate.content&&Array.isArray(candidate.content.parts)?candidate.content.parts:[]).map(part=>part&&part.text||'').filter(Boolean).join(' ');
+ }
+ return String(output||'').trim();
+}
 async function generateGeminiContentWithFallback(ai,prompt){
  const models=Array.from(new Set([GEMINI_MODEL,GEMINI_FALLBACK_MODEL].filter(Boolean)));let lastError=null;
  for(let i=0;i<models.length;i++){const model=models[i];for(let attempt=0;attempt<3;attempt++){
